@@ -22,6 +22,8 @@ export interface Config {
   /** W48-01: ELEVENLABS_API_KEY then ELEVENLABS_API_KEYS (comma-separated), tried in order. */
   elevenLabsKeys?: string[];
   providers: ProviderConfig;
+  /** GOOGLE_TOOLS=false hides the Gmail/Drive/Calendar tools (default on; they stay inert until the owner sets them up). */
+  googleTools?: boolean;
 }
 
 export function configSecrets(c: Config): string[] { return [c.token, c.apiKey, ...(c.oauthToken ? [c.oauthToken] : []), ...(c.upgradeGithubToken ? [c.upgradeGithubToken] : []), ...(c.upgradeRenderToken ? [c.upgradeRenderToken] : []), ...(Object.values(c.providers.keys).flat()), ...(c.backupKeys ?? []), ...(c.backupEncryptionKey ? [c.backupEncryptionKey] : []), ...(c.elevenLabsKey ? [c.elevenLabsKey] : []), ...(c.elevenLabsKeys ?? []), ...(c.updateKeys ?? [])].filter(Boolean); }
@@ -47,6 +49,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!EFFORTS.includes(effort)) throw new Error('CLAUDE_EFFORT must be low, medium, high, xhigh or max.');
   if (!['true', 'false'].includes(env.CLAUDE_FAST_MODE ?? 'true')) throw new Error('CLAUDE_FAST_MODE must be true or false.');
   if (!['true', 'false'].includes(env.LIVE_STEER ?? 'true')) throw new Error('LIVE_STEER must be true or false.');
+  if (!['true', 'false'].includes(env.GOOGLE_TOOLS ?? 'true')) throw new Error('GOOGLE_TOOLS must be true or false.');
   const families = (env.ALLOWED_MODEL_FAMILIES ?? 'fable,opus,sonnet').split(',').map(f => f.trim());
   if (!families.length || families.length > 8 || families.some(f => !/^[a-z]{1,32}$/.test(f))) throw new Error('ALLOWED_MODEL_FAMILIES must be a comma-separated list of model families, e.g. fable,opus,sonnet.');
   const modelFamilies = [...new Set(families)];
@@ -78,5 +81,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     effort, fast: (env.CLAUDE_FAST_MODE ?? 'true') === 'true', liveSteer: (env.LIVE_STEER ?? 'true') === 'true', permissionMode: 'auto', maxTurns, modelFamilies, ...(modelFamily ? { modelFamily } : {}), updateKeys: [env.RENDER_API_KEY, env.GITHUB_TOKEN].map(v => v?.trim()).filter((v): v is string => !!v),
     // B4: idle budget per task; clamped so setTimeout cannot overflow.
     timeoutMs: Math.min(positive('JOB_TIMEOUT_MINUTES', 20), 240) * 60_000,
+    googleTools: (env.GOOGLE_TOOLS ?? 'true') === 'true',
     dataDir: path.resolve(env.DATA_DIR ?? './data') };
 }

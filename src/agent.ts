@@ -8,8 +8,10 @@ import { SharedMemory } from './memory.js';
 import { SessionCatalog, SESSION_TOOL_NAMES, sessionServer } from './sessions.js';
 import { MEMORY_TOOL_NAMES, memoryServer } from './memory-tools.js';
 import { NativeBackground } from './native-background.js';
-import { privatePreview } from './safety.js';
+import { privatePreview, protectedInput } from './safety.js';
+import { GOOGLE_PROMPT } from './google-tools.js';
 import { PROJECT_TOOL_NAMES, projectServer, projectToolAllowedDuringChange, type ProjectToolContext } from './project-tools.js';
+import { buildSkillPlugin, SKILL_PLUGIN_NAME, type SkillPlugin } from './skills.js';
 
 export type AgentEvent = { type: 'session'; id: string } | { type: 'progress'; text: string }
   | { type: 'helpers'; count: number }
@@ -62,9 +64,25 @@ function apiFailure(error: string | undefined, detail: string): AgentApiError {
     oauth_org_not_allowed: 'The Claude account is not allowed to access this organization.',
     invalid_request: 'Claude API rejected the request configuration. Check model and account limits.',
     max_output_tokens: 'Claude reached its response token limit. Try a smaller task.',
+    network_error: 'Claude API could not be reached (network error). Please retry shortly.',
   };
   const kind = error && Object.hasOwn(messages, error) ? error : 'unknown';
   return new AgentApiError(kind, messages[kind] ?? 'Claude API request failed. Check API access or retry; the provider did not supply a recognized error category.');
+}
+
+/**
+ * W48-09: SDK error results and stream failures can carry the API problem only
+ * as text. Match well-known API error shapes so they count as API failures
+ * (pause/retry) instead of SDK errors. The text is matched, never echoed.
+ */
+export function apiKindFromText(text: string): string | undefined {
+  if (/credit balance|insufficient credits?|credit.*too low|billing_error/i.test(text)) return 'billing_error';
+  if (/authentication_error|invalid x-api-key|API Error: 401\b/i.test(text)) return 'authentication_failed';
+  if (/rate_limit_error|API Error: 429\b/i.test(text)) return 'rate_limit';
+  if (/overloaded_error|API Error: 529\b/i.test(text)) return 'overloaded';
+  if (/"type":\s*"api_error"|API Error: 5\d\d\b/i.test(text)) return 'server_error';
+  if (/\b(?:ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED)\b|fetch failed|socket hang up|API Error: Connection error/i.test(text)) return 'network_error';
+  return undefined;
 }
 
 export function agentEnvironment(config: Config): Record<string, string | undefined> {
@@ -116,6 +134,10 @@ export class ClaudeRunner implements Runner {
         + 'The SDK working directory is fixed for this turn. After create_project, call switch_project before building in it, supplying ONLY the remaining owner-authorized work in continue_task. The host starts that work in the actual target folder and saved chat after this turn succeeds, using the original deadline. Finish the turn after requesting a switch or closing the current project; execution tools are paused while it is pending. Do not use absolute paths, cd, helpers or another tool to work around the pending change. Use cancel_project_switch if the plan changes. Never copy the whole original task or repeat completed actions into a continuation. '
         + 'Current working project metadata:\n<project_metadata>\n' + JSON.stringify(await request.projects.catalog.get(request.projects.currentProject)) + '\n</project_metadata>'
       : '';
+    // Owner skills load through a host-built, skills-only plugin; settingSources stays [] (no settings, hooks or CLAUDE.md).
+    let skills: SkillPlugin | undefined;
+    try { skills = await buildSkillPlugin(this.config.dataDir, request.cwd); }
+    catch { console.warn('Owner skills could not be prepared; this task runs without them.'); }
     let repairingResponse = false, executionDenied = false, prompting = 0;
     // Query.close() aborts its controller. An attempt must never abort the
     // owner's task controller, which also governs steering and key recovery.
@@ -145,8 +167,8 @@ export class ClaudeRunner implements Runner {
         'For a bot self-upgrade, you have full access to inspect, clone, edit and test the public bot source inside the current project. Clone https://github.com/Alakananda-P/claude-telegram-agent.git into a project subdirectory, review its diff, run its tests, then use publish_bot_upgrade. That controlled tool may commit and push permitted source/test/docs changes without exposing service credentials, and presents the owner with a Deploy upgrade button. Never deploy directly, change service credentials or permissions, or claim an upgrade is deployed until the owner confirms and the host reports deployment started. ' +
         'Use the available tools proactively whenever needed to complete the owner task; slash commands and routine permission questions are unnecessary. Workspace tools are an allowed exception for schedules, task controls, file delivery, backups and Telegram message management. Use clock for actual time; create schedules only for owner-requested future work. You can inspect your sent Telegram messages with list_telegram_messages and remove them with delete_telegram_messages. Use these autonomously to clean obsolete/redundant status messages when helpful. Preserve useful answers and delivered files by default. List first and use verified message IDs; never guess IDs or claim deletion without checking each result. For a replied-to message, inspect its exact message_id. For cleanup of current progress, set include_current_task=true. Deleting a Telegram bubble does not erase saved chats, shared memory or project files. If an older message is not tracked, ask the owner to reply to it; Telegram normally only allows deletion within 48 hours. ' +
         'For bills: preserve original images; use edit_image for crops, rotation, contrast and deskew. Never guess an unclear amount, date or item into a final workbook. Send the relevant crop with deliver_file and ask the owner. Use validate_bill for quantity times rate and totals; arithmetic agreement alone does not prove handwriting recognition. ' +
-        'Put deliverables in output/. Only new or changed supported files inside output/ are sent automatically. Keep datasets, source files, caches and intermediate results elsewhere. Use deliver_file for explicit delivery from other project folders or clarification crops. ' + memoryPrompt + sessionPrompt + projectPrompt },
-      settingSources: [], skills: [], mcpServers: {
+        'Put deliverables in output/. Only new or changed supported files inside output/ are sent automatically. Keep datasets, source files, caches and intermediate results elsewhere. Use deliver_file for explicit delivery from other project folders or clarification crops. ' + (skills ? `The owner's skills (${SKILL_PLUGIN_NAME}:<name>) are available through the Skill tool; use one when it fits the task. ` : '') + memoryPrompt + sessionPrompt + projectPrompt + (request.workspace?.google ? GOOGLE_PROMPT : '') },
+      settingSources: [], ...(skills ? { plugins: [{ type: 'local' as const, path: skills.path, skipMcpDiscovery: true }], skills: skills.names.map(name => `${SKILL_PLUGIN_NAME}:${name}`) } : { skills: [] }), mcpServers: {
         ...(request.sessions ? { sessions: sessionServer(request.sessions) } : {}),
         ...(request.projects ? { projects: projectServer(request.projects) } : {}),
         ...(request.memoryEnabled === false ? {} : { memory: memoryServer(memory) }),
@@ -154,6 +176,7 @@ export class ClaudeRunner implements Runner {
       }, allowedTools: allowed, strictMcpConfig: true,
       persistSession: true, maxTurns: this.config.maxTurns,
       hooks: { PreToolUse: [{ hooks: [async event => {
+        if (event.hook_event_name === 'PreToolUse' && protectedInput(event.tool_input, this.config.dataDir)) return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: 'Google OAuth credentials are host-only. Use google_status / google_setup / google_disconnect instead of reading or changing those files.' } };
         if (event.hook_event_name === 'PreToolUse' && request.projects?.pending() && !projectToolAllowedDuringChange(event.tool_name)) {
           return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,
             permissionDecisionReason: 'A project change is pending. Finish this turn so the host can change the real working folder. Do not execute or repeat work in the old folder. Use cancel_project_switch to cancel the pending change.' } };
@@ -311,7 +334,11 @@ export class ClaudeRunner implements Runner {
           if (safetyError) throw safetyError;
           if (event.stop_reason === 'refusal') throw new AgentSafetyError();
           if (apiError) throw apiError;
-          if (event.subtype !== 'success' || event.is_error) throw new AgentError(`Claude stopped (${event.subtype}). Check account access or retry with a smaller task; work was not automatically retried.`);
+          if (event.subtype !== 'success' || event.is_error) {
+            const kind = apiKindFromText([...(event.subtype === 'success' ? [event.result] : event.errors ?? [])].join('\n'));
+            if (kind) throw apiFailure(kind, '');
+            throw new AgentError(`Claude stopped (${event.subtype}). Check account access or retry with a smaller task; work was not automatically retried.`);
+          }
           if (!initialized) throw new AgentError('Claude returned a result without verified initialization.');
           if (event.permission_denials.length) await emit({ type: 'progress', text: `${event.permission_denials.length} tool request(s) were denied by the permission system.` });
           const ids = event.user_message_uuids ?? (event.user_message_uuid ? [event.user_message_uuid] : []);
@@ -364,6 +391,8 @@ export class ClaudeRunner implements Runner {
       // stream rather than yielding a result. Preserve the safe original cause.
       if (safetyError && !(error instanceof AgentError)) throw safetyError;
       if (apiError && !(error instanceof AgentError)) throw apiError;
+      const kind = !(error instanceof AgentError) && !abort.signal.aborted && error instanceof Error ? apiKindFromText(error.message) : undefined;
+      if (kind) throw apiFailure(kind, '');
       throw error;
     } finally {
       abort.signal.removeEventListener('abort', cancelAttempt);

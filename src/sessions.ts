@@ -103,7 +103,7 @@ export class SessionCatalog {
   async backfill(): Promise<void> {
     for (const record of this.store.data.conversations ?? []) await this.ensureName(record.id);
     for (const { record, versions } of this.groups()) if (record.titleSource === 'fallback') {
-      const titled = [...versions].reverse().find(s => s.title && s.titleSource && s.titleSource !== 'fallback');
+      const titled = versions.findLast(s => s.title && s.titleSource && s.titleSource !== 'fallback');
       if (titled) { record.title = titled.title; record.titleSource = titled.titleSource; record.titleAttempted = titled.titleAttempted; }
     }
     await this.store.save();

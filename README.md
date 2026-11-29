@@ -68,6 +68,10 @@ API-key setup.
 
 - Runs Claude Code's standard tools: shell commands, code/file editing, Git,
   dependency installation, tests and other tasks supported by the runtime.
+- Owner skills: put `<name>/SKILL.md` folders in `/data/skills` (all projects) or a project's
+  `.claude/skills` (wins a name clash). Each query loads them as `myra:<name>` through a generated
+  skills-only plugin; only `name` and `description` frontmatter is kept (no hooks or tool grants),
+  and project settings, hooks and CLAUDE.md stay ignored. New skills apply from the next message.
 - Uses Telegram private text, photo, video, audio and voice messages; only your numeric Telegram
   user ID may issue work. Groups and other senders are ignored.
 - Saves a separate conversation for each named project. Files and transcripts
@@ -161,12 +165,18 @@ API-key setup.
   next check and paginated status-transition history. Hash identities and history persist on `/data`;
   raw keys and provider error text never enter the status store. Replacing a key creates a new identity.
   Healthy keys receive a one-output-token Sonnet check every six hours when idle; credit/auth/limit
-  failures every 30 minutes, network/server failures every two minutes. Checks are serialized,
+  failures every 10 minutes, network/server failures every two minutes. Checks are serialized,
   abort when a task begins, survive restarts by their saved deadlines, and re-enable only on success.
   Successful check tokens and estimated cost enter the lifetime usage ledger. These checks establish
   basic API access, not a balance or access to every model/Fast tier. `/health retry` requests checks
-  without blindly enabling keys or clearing history. Recovery does not replay failed tasks or unpause
-  the queue automatically; use Queue to review/retry. The monitor runs in the existing Render worker.
+  without blindly enabling keys or clearing history. A Claude API failure (credits, key, account,
+  rate limit, overload, server or network) is told in one lasting message; the task is saved in its
+  queue position (at most 10 saved tasks, 24 hours). Busy-API failures retry after 30 s, 2 min and
+  5 min; credit/key/account failures pause the queue until a check succeeds, then saved tasks run
+  first with a note to continue rather than repeat work. `/stop` or Cancel removes a saved task.
+  The monitor runs in the existing Render worker. Crashes and fatal exits are appended (redacted,
+  last 200 lines) to `/data/bot/crash.log`; after an abnormal end the owner gets one notice and
+  `/health` shows the last crash line.
   After 48 hours of consecutive observed `authentication_failed` responses, a fresh
   authentication failure permanently retires the key from routing and further checks.
   Success or a different error resets the streak. Retirement and redacted history

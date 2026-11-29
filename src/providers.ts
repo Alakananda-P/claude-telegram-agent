@@ -479,8 +479,10 @@ export class RoutedRunner implements Runner {
           abort,
         );
       } catch (error) {
-        if (hadEffect || !(error instanceof AgentApiError) || !ELIGIBLE_FALLBACK_KINDS.includes(error.kind)) throw error;
-        this.health.markFailure(target.provider, error.kind);
+        if (hadEffect || !(error instanceof AgentApiError)) throw error;
+        // W48-09: a fallback that fails before doing anything must not hide the primary failure
+        // (e.g. Claude credits) behind its own error; the caller then reports the primary one.
+        if (ELIGIBLE_FALLBACK_KINDS.includes(error.kind)) this.health.markFailure(target.provider, error.kind);
       }
     }
     return undefined;

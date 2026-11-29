@@ -4,6 +4,7 @@ import type { StateStore } from './state.js';
 import type { AgentSettings } from './settings.js';
 import { projectName, redact } from './safety.js';
 import { assertProjectWork, projectAcceptsWork } from './project-state.js';
+import type { ApiRetry } from './api-pause.js';
 
 export interface TelegramMessageContext { beforeMessageId?: number; replyToMessageId?: number }
 
@@ -23,6 +24,8 @@ export interface Task {
   deadlineAt?: string; handoffFrom?: string;
   /** Started with /plan: the SDK begins in plan mode and the owner approves the plan. */
   planMode?: boolean;
+  /** W48-09: failed on a Claude API problem and saved (queued in place) for an automatic re-run. */
+  apiRetry?: ApiRetry;
 }
 export interface Schedule {
   id: string; name: string; kind: Task['kind']; prompt: string; project: string; timezone: string;
@@ -52,7 +55,7 @@ export class Automation {
   constructor(readonly store: StateStore) { store.data.tasks ??= []; store.data.schedules ??= []; }
   taskView(query: { offset?: number; limit?: number; project?: string; status?: Task['status']; include_summary?: boolean } = {}, secrets: string[] = []) {
     const offset = query.offset ?? 0, limit = query.limit ?? 20;
-    const records = this.store.data.tasks!.filter(t => (!query.project || t.project === query.project) && (!query.status || t.status === query.status)).slice().reverse();
+    const records = this.store.data.tasks!.filter(t => (!query.project || t.project === query.project) && (!query.status || t.status === query.status)).toReversed();
     return { paused: !!this.store.data.queuePaused, total: records.length, offset, nextOffset: offset + limit < records.length ? offset + limit : null,
       tasks: records.slice(offset, offset + limit).map(t => ({ id: t.id, kind: t.kind, project: t.project, chatKey: t.chatKey, status: t.status, createdAt: t.createdAt,
         startedAt: t.startedAt, finishedAt: t.finishedAt, failureKind: t.failureKind,
@@ -113,8 +116,42 @@ export class Automation {
     if (i < 0) throw new Error('Queued task not found.');
     list.unshift(...list.splice(i, 1)); await this.store.save();
   }
-  /** B1: remembers why the queue paused so a later key recovery can resume an API pause, never an owner pause. */
-  async setPaused(paused: boolean, reason = 'owner'): Promise<void> { const d = this.store.data; d.queuePaused = paused; if (paused) d.queuePauseReason = reason; else delete d.queuePauseReason; await this.store.save(); }
+  /** B1: remembers why the queue paused so a later key recovery can resume an API pause, never an owner pause.
+   * W48-09: retryAt (API pauses only) is when a transient failure is retried even without a key check. */
+  async setPaused(paused: boolean, reason = 'owner', retryAt?: string): Promise<void> {
+    const d = this.store.data; d.queuePaused = paused;
+    if (paused) d.queuePauseReason = reason; else delete d.queuePauseReason;
+    if (paused && retryAt && reason.startsWith('api:')) d.apiRetryAt = retryAt; else delete d.apiRetryAt;
+    await this.store.save();
+  }
+  /** W48-09: queued tasks saved after a Claude API failure, oldest first. */
+  savedApiTasks(): Task[] { return this.store.data.tasks!.filter(t => t.status === 'queued' && t.apiRetry); }
+  /** W48-09: puts a task that failed on a Claude API problem back in its original queue position, so it runs before newer messages. */
+  async requeue(id: string): Promise<void> {
+    const task = this.store.data.tasks!.find(t => t.id === id);
+    if (!task?.apiRetry) throw new Error('Only tasks saved after an API failure can be requeued.');
+    task.status = 'queued'; delete task.startedAt; delete task.finishedAt; delete task.deadlineAt; delete task.failureKind;
+    // Steers already answered stay answered; the others are delivered again with the re-run.
+    for (const steer of task.steers ?? []) if (steer.status !== 'answered') steer.status = 'preparing';
+    await this.store.save();
+  }
+  /** W48-09: drops saved tasks older than maxAgeMs, then the oldest beyond max. Dropped tasks become failed (Retry in /queue). */
+  async dropSavedApiTasks(max: number, maxAgeMs: number, now = Date.now()): Promise<{ expired: Task[]; overflow: Task[] }> {
+    const saved = this.savedApiTasks();
+    const expired = saved.filter(t => now - Date.parse(t.apiRetry!.savedAt) > maxAgeMs);
+    const kept = saved.filter(t => !expired.includes(t)).sort((a, b) => Date.parse(a.apiRetry!.savedAt) - Date.parse(b.apiRetry!.savedAt));
+    const overflow = kept.slice(0, Math.max(0, kept.length - max));
+    for (const task of [...expired, ...overflow]) { task.status = 'failed'; task.failureKind = 'api_failure'; task.finishedAt = new Date(now).toISOString(); }
+    if (expired.length || overflow.length) await this.store.save();
+    return { expired, overflow };
+  }
+  /** W48-09: /stop while nothing runs cancels the tasks waiting for the API. */
+  async cancelSavedApiTasks(): Promise<Task[]> {
+    const saved = this.savedApiTasks();
+    for (const task of saved) { task.status = 'cancelled'; task.failureKind = 'owner_cancelled'; task.finishedAt = new Date().toISOString(); }
+    if (saved.length) await this.store.save();
+    return saved;
+  }
   private makeSchedule(input: ScheduleInput, now: Date): Schedule {
     projectName(input.project);
     if (!input.name.trim() || input.name.length > 80 || !input.prompt.trim() || input.prompt.length > 10000) throw new Error('Use a short name and a nonempty task.');

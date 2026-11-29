@@ -17,7 +17,8 @@ const isoDate = z.string().datetime();
 const messageContext = z.object({ beforeMessageId: z.number().int().positive().optional(), replyToMessageId: z.number().int().positive().optional() }).optional();
 const outage = z.object({ startedAt: isoDate, failures: z.number().int().positive(), reason: z.string().max(64) });
 const steerSchema = z.object({ messageContext, id: identifier, text: z.string().min(1).max(30000), displayText: z.string().max(30000), status: z.enum(['preparing', 'sent', 'answered', 'failed']), voiceInput: z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/).optional(), attachedFiles: z.array(z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/)).optional(), archived: z.boolean().optional() });
-const taskSchema = z.object({ autoRetry: z.boolean().optional(), deadlineAt: isoDate.optional(), handoffFrom: identifier.optional(), planMode: z.boolean().optional(), failureKind: z.enum(['safety_refusal', 'timeout', 'owner_cancelled', 'shutdown', 'worker_restart', 'api_failure', 'sdk_error', 'storage_failure', 'transcription_failed']).optional(), messageContext, id: identifier, project: projectId, chatKey: identifier, kind: z.enum(['agent', 'reminder', 'backup']), status: z.enum(['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']), prompt: z.string().min(1).max(30000), createdAt: isoDate, settings: z.custom(validSettings).optional(), steers: z.array(steerSchema).optional(), voiceInput: z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/).optional(), attachedFiles: z.array(z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/)).optional() });
+const apiRetrySchema = z.object({ kind: z.string().regex(/^[a-z_]{1,64}$/), attempts: z.number().int().positive(), savedAt: isoDate, usedTools: z.boolean().optional() });
+const taskSchema = z.object({ apiRetry: apiRetrySchema.optional(), autoRetry: z.boolean().optional(), deadlineAt: isoDate.optional(), handoffFrom: identifier.optional(), planMode: z.boolean().optional(), failureKind: z.enum(['safety_refusal', 'timeout', 'owner_cancelled', 'shutdown', 'worker_restart', 'api_failure', 'sdk_error', 'storage_failure', 'transcription_failed']).optional(), messageContext, id: identifier, project: projectId, chatKey: identifier, kind: z.enum(['agent', 'reminder', 'backup']), status: z.enum(['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']), prompt: z.string().min(1).max(30000), createdAt: isoDate, settings: z.custom(validSettings).optional(), steers: z.array(steerSchema).optional(), voiceInput: z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/).optional(), attachedFiles: z.array(z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/)).optional() });
 const automationState = z.object({
   projects: z.array(projectRecordSchema).refine(records => new Set(records.map(p => p.id)).size === records.length).optional(),
   backgroundJobs: z.array(backgroundJobSchema).optional(),
@@ -88,6 +89,8 @@ export interface State {
   chatUiResetDone?: boolean;
   upgradeCheck?: { attempted: boolean; passed: boolean; actualSpeed?: string; checkId?: string };
   tasks?: Task[]; schedules?: Schedule[]; uploads?: Upload[]; batches?: Batch[]; queuePaused?: boolean; /** B1: 'owner' or 'api:<kind>'; only API pauses resume automatically. */ queuePauseReason?: string;
+  /** W48-09: an API pause for a transient failure lifts itself at this time for the next automatic retry. */
+  apiRetryAt?: string;
   bindings?: Record<string, string>; drafts?: Record<string, string>; purgedSessions?: string[];
   resumeDisabled?: string[]; sessionCredentials?: Record<string, string>; disabledKeyIds?: string[]; activeKeyId?: string;
   freshContexts?: Record<string, string>;

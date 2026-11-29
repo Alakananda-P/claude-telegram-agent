@@ -38,7 +38,7 @@ export class BackgroundJobs {
     store.data.backgroundJobs ??= []; this.secrets = configSecrets(config); this.dir = path.join(path.dirname(store.file), 'background');
   }
   private job(id: string): BackgroundJob { const job = this.store.data.backgroundJobs!.find(j => j.id === id); if (!job) throw new BackgroundError('Background job not found.'); return job; }
-  list(offset = 0, limit = 20): BackgroundJob[] { return this.store.data.backgroundJobs!.slice().reverse().slice(Math.max(0, offset), Math.max(0, offset) + Math.min(50, Math.max(1, limit))).map(j => ({ ...j, args: [...j.args] })); }
+  list(offset = 0, limit = 20): BackgroundJob[] { return this.store.data.backgroundJobs!.toReversed().slice(Math.max(0, offset), Math.max(0, offset) + Math.min(50, Math.max(1, limit))).map(j => ({ ...j, args: [...j.args] })); }
   private logFile(id: string) { if (!/^[a-f0-9]{16}$/.test(id)) throw new BackgroundError('Invalid background job ID.'); return path.join(this.dir, id + '.log'); }
   private safeOutput(raw: string): string {
     let safe = redact(raw, this.secrets);

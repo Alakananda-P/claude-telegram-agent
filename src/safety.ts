@@ -101,6 +101,19 @@ export function secretPath(relative: string): boolean {
   return relative.split(/[\\/]/).some(part => /^(\.env(?:\..*)?|\.git|\.ssh|\.aws|\.claude|\.kaggle|\.docker|\.gnupg|\.secrets?|secrets?(?:\.[a-z0-9]+)?|kaggle\.json|\.netrc|_netrc|\.pgpass|\.git-credentials|\.npmrc|\.pypirc|credentials(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?)$/i.test(part)
     || /\.(pem|key|p12|pfx|jks|keystore|ppk)$/i.test(part));
 }
+// C5: host-only secret folders (<DATA_DIR>/bot/google: OAuth client and tokens) are never project files, transfers or tool targets.
+const protectedDirectories = new Set<string>();
+export function protectDirectory(dir: string): string { const abs = path.resolve(dir); protectedDirectories.add(abs); return abs; }
+export function googleSecretDir(dataDir: string): string { return protectDirectory(path.join(path.resolve(dataDir), 'bot', 'google')); }
+export function protectedPath(file: string): boolean { const abs = path.resolve(file); return [...protectedDirectories].some(d => abs === d || abs.startsWith(d + path.sep)); }
+/** A tool input that names a protected folder: its absolute path, a bot/google path segment or google/{token,client}.json. */
+export function protectedInput(input: unknown, dataDir?: string): boolean {
+  if (dataDir) googleSecretDir(dataDir);
+  let text: string;
+  try { text = (typeof input === 'string' ? input : JSON.stringify(input) ?? '').replace(/\\+/g, '/'); } catch { return false; }
+  return /(?:^|[^A-Za-z0-9_.-])bot\/+google(?=$|[/"'\s*?;&|)`])/.test(text) || /(?:^|[^A-Za-z0-9_.-])google\/+(?:token|client)\.json\b/.test(text)
+    || [...protectedDirectories].some(d => text.includes(d.replace(/\\+/g, '/')));
+}
 /** C3: configured credentials or a recognizable token shape inside file bytes. */
 export function credentialContent(bytes: Buffer, secrets: string[] = []): boolean {
   return secrets.some(s => s.length > 5 && bytes.includes(Buffer.from(s))) || detectTokens(bytes.toString('latin1')).length > 0;
@@ -122,6 +135,7 @@ export async function safeFile(root: string, relative: string): Promise<string> 
     if (!(await lstat(target)).isFile()) throw new PathAccessError('Choose a regular file, not a directory.');
     const resolved = await realpath(target);
     if (!resolved.startsWith(base + path.sep)) throw new PathAccessError('File path is outside the project.');
+    if (protectedPath(resolved)) throw new PathAccessError('File path is not allowed. Use a relative file inside the current project.');
     return resolved;
   } catch (error) {
     if (error instanceof PathAccessError) throw error;

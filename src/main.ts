@@ -21,6 +21,14 @@ import { ModelCatalog, fetchModels } from './models.js';
 import { PriceBook, fetchPricingPage } from './pricing.js';
 import { ProviderHealthTracker, ProviderRunner, RoutedRunner } from './providers.js';
 import { UpdateClient, updateConfig } from './updater.js';
+import { CrashJournal, type PreviousRun } from './crash-journal.js';
+
+/** W48-09: set once the data folder is known; process-level handlers append to it. */
+let journal: CrashJournal | undefined;
+/** A fatal line was already written, so the exit handler adds none. */
+let fatalRecorded = false;
+/** SIGTERM/SIGINT arrived: errors while shutting down are not reported as a crash. */
+let shutdownRequested = false;
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -29,6 +37,10 @@ async function main(): Promise<void> {
     return;
   }
   for (const dir of ['home', 'claude', 'workspaces', 'bot']) await mkdir(path.join(config.dataDir, dir), { recursive: true, mode: 0o700 });
+  journal = new CrashJournal(path.join(config.dataDir, 'bot', 'crash.log'), configSecrets(config));
+  const previousRun: PreviousRun = journal.previousRun();
+  journal.record('start');
+  if (previousRun.abnormal) console.warn(`Previous run ended abnormally: ${previousRun.reason ?? 'unknown'}.`);
   const store = await StateStore.open(path.join(config.dataDir, 'bot', 'state.json'));
   const chats = new ChatArchive(path.join(config.dataDir, 'bot', 'chats'), configSecrets(config));
   const recovered = await chats.importHistory(path.join(config.dataDir, 'claude', 'projects'), [...(store.data.purgedSessions ?? []), ...store.data.conversations!.filter(s => s.trashedAt).map(s => s.id)]);
@@ -72,6 +84,7 @@ async function main(): Promise<void> {
   });
   const controller = new Controller(config, store, telegram, routedRunner, ledger, new HaikuTitles(config, ledger, undefined, () => keys.selectedConfig()), keys, undefined, new LiveSteerResponder(config, ledger, undefined, () => keys.selectedConfig()));
   controller.models = models;
+  controller.crashJournal = journal;
   const updates = updateConfig(process.env); if (updates) controller.updates = new UpdateClient(updates);
   announce = () => controller.announceModelChanges().catch(() => {});
   const shutdown = new AbortController();
@@ -82,14 +95,20 @@ async function main(): Promise<void> {
     shutdown.abort();
     clearInterval(modelTimer);
     void keys.stop().catch(() => {});
-    const forcedExit = setTimeout(() => process.exit(1), 25_000);
+    const forcedExit = setTimeout(() => { fatalRecorded = true; journal?.record('forced_exit', 'shutdown took longer than 25 s'); process.exit(1); }, 25_000);
     forcedExit.unref();
     void controller.stop().catch(() => {}).finally(() => clearTimeout(forcedExit));
   };
-  process.once('SIGTERM', stop);
-  process.once('SIGINT', stop);
+  // W48-09: a requested shutdown leaves a clean marker, so the next start knows this was not a crash.
+  const onSignal = (signal: NodeJS.Signals) => { if (!stopping) journal?.record('clean_shutdown', signal); shutdownRequested = true; stop(); };
+  process.once('SIGTERM', onSignal);
+  process.once('SIGINT', onSignal);
   let keepAlive: ReturnType<typeof setInterval> | undefined;
-  process.on('exit', code => { if (!stopping) console.error(`Worker exited without a shutdown request (code ${code}).`); });
+  process.on('exit', code => {
+    if (stopping) return;
+    console.error(`Worker exited without a shutdown request (code ${code}).`);
+    if (!fatalRecorded) journal?.record('exit', `exit without a shutdown request (code ${code})`);
+  });
   try {
     await controller.prepareSessions(shutdown.signal);
     const checkId = process.env.VERIFY_AGENT_CHECK_ID ?? 'initial-upgrade';
@@ -182,7 +201,7 @@ async function main(): Promise<void> {
     if (updated) await controller.reportUpdate(runningCommit, agentPassed);
     await announce();
     void checkPrices();
-    await controller.restartNotice().catch(() => {});
+    await controller.restartNotice(previousRun).catch(() => {});
     console.log('Private Telegram worker started.');
     controller.start();
     keys.start();
@@ -205,10 +224,11 @@ function crashLine(kind: string, error: unknown): string {
   const frames = error instanceof Error ? (error.stack ?? '').split('\n').filter(line => /^\s+at /.test(line)).slice(0, 3).map(line => line.trim().replace(/\(.*[\\/]((?:src|dist)[\\/][^)]+)\)/, '($1)')).join(' | ') : '';
   return `${kind}: ${error instanceof Error ? error.name : typeof error}${frames ? ' ' + frames : ''}`;
 }
-process.on('unhandledRejection', error => console.error(crashLine('Unhandled async error; the worker keeps running', error)));
-process.on('uncaughtException', error => { console.error(crashLine('Uncaught error; the worker restarts', error)); process.exit(1); });
+process.on('unhandledRejection', error => { console.error(crashLine('Unhandled async error; the worker keeps running', error)); journal?.record('unhandledRejection', error); });
+process.on('uncaughtException', error => { console.error(crashLine('Uncaught error; the worker restarts', error)); fatalRecorded = true; journal?.record('uncaughtException', error); process.exit(1); });
 
 main().catch(error => {
+  if (!fatalRecorded && !shutdownRequested) { fatalRecorded = true; journal?.record('fatal', error); }
   // Never dump SDK, fetch, or Telegram error objects containing request secrets.
   if (error instanceof TelegramError) console.error(`${error.message} Network: ${error.networkCode ?? 'none'}.`);
   else if (error instanceof Error && /^(Set |Invalid TELEGRAM|CLAUDE_|MAX_|JOB_TIMEOUT|This bot already|Cannot load bot state)/.test(error.message)) console.error(error.message);

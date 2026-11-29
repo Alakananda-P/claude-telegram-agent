@@ -39,14 +39,15 @@ test('five-key routing is immediate, sticky and persists every failure and recov
   assert.ok(!raw.includes('secret details'));
 });
 
-test('failed keys recheck after 30 minutes, recover without changing active key, and keep history', async () => {
+test('failed keys recheck after 10 minutes, recover without changing active key, and keep history', async () => {
   let probes = 0;
   const { pool, store, advance } = await setup(async () => { probes++; return { ok: true }; });
   for (const r of pool.list()) await pool.success(r.id);
   const [first, second] = pool.list(); store.data.activeKeyId = second.id;
   await pool.failure(first.id, 'billing_error');
   await pool.checkDue(); assert.equal(probes, 0);
-  advance(30 * 60_000); await pool.checkDue(); assert.equal(probes, 1);
+  advance(9 * 60_000); await pool.checkDue(); assert.equal(probes, 0);
+  advance(60_000); await pool.checkDue(); assert.equal(probes, 1);
   assert.equal(pool.list()[0].status, 'healthy'); assert.equal(store.data.activeKeyId, second.id);
   assert.ok(!store.data.disabledKeyIds!.includes(first.id));
   assert.ok(pool.list()[0].history.some(h => h.event === 'recovered'));
@@ -251,4 +252,16 @@ test('the Remove button works from Telegram for the owner only', async () => {
   const tap = (from: number) => bot.callback({ id: 'k', from: { id: from }, message: { from: { id: 123 }, chat: { id: 123, type: 'private' }, text: '', message_id: 5 }, data: 'keyremove ' + ids[1] });
   await tap(999); assert.ok(store.data.keyRecords![ids[1]], 'not the owner');
   await tap(123); assert.equal(store.data.keyRecords![ids[1]], undefined); assert.match(panels.at(-1)!, /Key removed/);
+});
+
+test('W48-09: recheckSoon brings every key check forward while the queue waits, never later than planned', async () => {
+  let probes = 0;
+  const { pool, advance } = await setup(async () => { probes++; return { ok: true }; });
+  for (const r of pool.list()) await pool.success(r.id);
+  const wait = () => pool.list().map(r => Date.parse(r.nextCheckAt) - Date.parse(r.lastSuccessAt!));
+  assert.ok(wait().every(ms => ms === 6 * 60 * 60_000), 'healthy keys normally wait 6 hours');
+  await pool.recheckSoon(10 * 60_000);
+  assert.ok(wait().every(ms => ms === 10 * 60_000));
+  await pool.recheckSoon(60 * 60_000); assert.ok(wait().every(ms => ms === 10 * 60_000), 'never moved later');
+  advance(10 * 60_000); await pool.checkDue(); assert.equal(probes, pool.list().length);
 });

@@ -220,7 +220,7 @@ export class Telegram {
 
   async typing(chat: number, action: 'typing' | 'upload_document' | 'upload_photo' = 'typing'): Promise<void> { await this.call('sendChatAction', { chat_id: chat, action }); }
 
-  async panel(chat: number, text: string, buttons: Buttons, editId?: number, scope = 'controls'): Promise<void> {
+  async panel(chat: number, text: string, buttons: Buttons, editId?: number, scope = 'controls', ttlMs?: number): Promise<void> {
     return this.serializeUi(async () => {
       // A callback can arrive from a panel already captured by a chat switch.
       // Never edit that panel: the cleanup worker may be deleting it right now.
@@ -238,7 +238,7 @@ export class Telegram {
       // A removed/too-old panel is replaced. Ordinary navigation edits in place.
     }
     if (id === undefined) id = (await this.call<{ message_id: number }>('sendMessage', payload)).message_id;
-    await this.trackUi(chat, id, 'panel', scope);
+    await this.trackUi(chat, id, 'panel', scope, ttlMs);
     for (const previous of this.timeline?.data.uiMessages ?? []) {
       if (previous.chat === chat && previous.kind === 'panel' && previous.scope === scope && previous.id !== id) previous.expiresAt = Date.now();
     }

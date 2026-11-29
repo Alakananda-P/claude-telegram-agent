@@ -587,9 +587,9 @@ test('a progress indicator that cannot be deleted is neutralised, so no helper t
 });
 
 test('an API failure tells the owner the reason and offers a Retry button for that task', async () => {
-  const { bot, replies, panels, store } = await setup({ async run(_r, emit) { await emit({ type: 'session', id: 'api-chat' }); throw new AgentApiError('billing_error', 'Claude API billing or credits blocked this request. Check the Anthropic account balance and billing settings.'); } });
+  const { bot, replies, panels, store } = await setup({ async run(_r, emit) { await emit({ type: 'session', id: 'api-chat' }); throw new AgentApiError('model_not_found', 'The selected Claude model is unavailable to this API key. Check model access.'); } });
   await bot.handle(message('make the sheet')); await bot.idle();
-  assert.match(replies.join('\n'), /billing or credits/);
+  assert.match(replies.join('\n'), /model is unavailable/);
   const id = store.data.tasks![0].id;
   assert.ok(panels.at(-1)!.buttons.flat().some(b => b.callback_data === 'taskretry ' + id));
   assert.match(panels.at(-1)!.text, /Retry/);
@@ -887,7 +887,8 @@ test('background work remains alive after the model turn and a new chat, then no
     assert.equal(bot.background.list()[0].status, 'running');
     await bot.handle(message('/new')); assert.equal(store.data.sessions.default, undefined);
     await bot.background.wait(jobId); await bot.background.tick();
-    assert.ok(replies.some(r => r.includes('Monitor: completed')));
+    assert.ok(replies.some(r => r === '✅ Background job “Monitor”: completed. Output: /background'), 'W48-10: one plain status line, no pasted log');
+    assert.ok(!replies.some(r => r.includes('BACKGROUND_AFTER_CHAT')));
     const archive = await new ChatArchive(path.join(dataDir, 'bot/chats'), []).read('background-source');
     assert.ok(archive.some(t => t.text.includes('BACKGROUND_AFTER_CHAT')));
   } finally { await bot.stop(); }
@@ -975,57 +976,58 @@ test('safety refusal is recorded distinctly without pausing unrelated future req
   const reopened=await StateStore.open(store.file);assert.equal(reopened.data.tasks![0].failureKind,'safety_refusal');
 });
 
-test('M2 + W47-06: a busy API does not pause the queue and the task is retried once automatically', async () => {
+test('W48-09: a busy API pauses briefly, keeps the task in place and retries it automatically with backoff', async () => {
   let runs = 0;
-  const { bot, panels, store } = await setup({ async run(_r, emit) { runs++; await emit({ type: 'session', id: 'busy-' + runs }); if (runs === 1) throw new AgentApiError('overloaded', 'Claude API is overloaded.'); return { text: 'Done after retry', session: 'busy-' + runs, cumulativeCost: 0 }; } });
-  bot.autoRetryDelayMs = 0;
+  const { bot, store } = await setup({ async run(_r, emit) { runs++; await emit({ type: 'session', id: 'busy-' + runs }); if (runs === 1) throw new AgentApiError('overloaded', 'Claude API is overloaded.'); return { text: 'Done after retry', session: 'busy-' + runs, cumulativeCost: 0 }; } });
   await bot.handle(message('make the sheet')); await bot.idle();
-  for (let i = 0; i < 200 && store.data.tasks![1]?.status !== 'completed'; i++) { await new Promise(r => setTimeout(r, 5)); await bot.idle(); }
-  await bot.idle();
-  assert.equal(store.data.queuePaused ?? false, false);
-  assert.equal(runs, 2); assert.equal(store.data.tasks!.length, 2);
-  assert.equal(store.data.tasks![1].status, 'completed'); assert.equal(store.data.tasks![1].autoRetry, true);
-  assert.match(panels.find(p => /overloaded/.test(p.text))!.text, /automatically/);
+  assert.equal(store.data.queuePaused, true); assert.equal(store.data.queuePauseReason, 'api:overloaded');
+  assert.equal(store.data.tasks!.length, 1); assert.equal(store.data.tasks![0].status, 'queued'); assert.equal(store.data.tasks![0].apiRetry?.attempts, 1);
+  await bot.tick(new Date(Date.now() + 10_000)); await bot.idle(); assert.equal(runs, 1, 'waits for the backoff');
+  await bot.tick(new Date(Date.now() + 31_000)); await bot.idle();
+  assert.equal(runs, 2); assert.equal(store.data.tasks!.length, 1, 'the same task re-ran; no copy');
+  assert.equal(store.data.tasks![0].status, 'completed'); assert.equal(store.data.queuePaused, false);
 });
-test('M2: a second busy failure is not retried again, and a task that already used tools is never auto-retried', async () => {
+test('W48-09: transient retries stop after three, then the task waits for a healthy key; after six failed attempts it is kept for a manual Retry', async () => {
   let runs = 0;
-  const { bot, panels, store } = await setup({ async run(r, emit) { runs++; await emit({ type: 'session', id: 'busy-' + runs }); if (/tools/.test(r.prompt)) await emit({ type: 'effect', tool: 'Bash' }); throw new AgentApiError('overloaded', 'Claude API is overloaded.'); } });
-  bot.autoRetryDelayMs = 0;
+  const { bot, panels, store, replies } = await setup({ async run(_r, emit) { runs++; await emit({ type: 'session', id: 'busy-' + runs }); throw new AgentApiError('overloaded', 'Claude API is overloaded.'); } });
   await bot.handle(message('make the sheet')); await bot.idle();
-  for (let i = 0; i < 50; i++) { await new Promise(r => setTimeout(r, 5)); await bot.idle(); }
-  assert.equal(runs, 2, 'only one automatic retry'); assert.equal(store.data.queuePaused ?? false, false);
-  assert.ok(panels.at(-1)!.buttons.flat().some(b => b.callback_data === 'taskretry ' + store.data.tasks![1].id));
+  for (let i = 0; i < 3; i++) { await bot.tick(new Date(Date.now() + 10 * 60_000)); await bot.idle(); }
+  assert.equal(runs, 4); assert.equal(store.data.apiRetryAt, undefined, 'no timed retry after three');
+  assert.equal(store.data.tasks![0].status, 'queued'); assert.match(replies.at(-1)!, /still failed after 3 retries.*queue is paused/i);
+  await bot.tick(new Date(Date.now() + 60 * 60_000)); await bot.idle(); assert.equal(runs, 4, 'only a working key resumes it now');
+  const keys = bot['keys'];
+  await keys.success(keys.list()[0].id, 'check'); await bot.idle(); assert.equal(runs, 5);
+  await keys.success(keys.list()[0].id, 'check'); await bot.idle(); assert.equal(runs, 6);
+  assert.equal(store.data.tasks![0].status, 'failed'); assert.equal(store.data.tasks!.length, 1);
+  assert.match(replies.join('\n'), /stopped retrying automatically after 6 failed attempts/);
+  assert.ok(panels.at(-1)!.buttons.flat().some(b => b.callback_data === 'taskretry ' + store.data.tasks![0].id));
+});
+test('W48-09: a task that already used tools is re-run with a note to continue, not repeat', async () => {
+  const prompts: string[] = []; let runs = 0;
+  const { bot, store } = await setup({ async run(r, emit) { runs++; prompts.push(r.prompt); await emit({ type: 'session', id: 'tools-' + runs }); if (runs === 1) { await emit({ type: 'effect', tool: 'Bash' }); throw new AgentApiError('billing_error', 'Billing'); } return { text: 'done', session: 'tools-' + runs, cumulativeCost: 0 }; } });
   await bot.handle(message('run the tools')); await bot.idle();
-  for (let i = 0; i < 50; i++) { await new Promise(r => setTimeout(r, 5)); await bot.idle(); }
-  assert.equal(runs, 3, 'no automatic replay after tools ran');
-});
-test('M2: a manual Retry during the wait replaces the automatic retry, so the task runs once more only', async () => {
-  let runs = 0;
-  const { bot, store } = await setup({ async run(_r, emit) { runs++; await emit({ type: 'session', id: 'busy-' + runs }); if (runs === 1) throw new AgentApiError('overloaded', 'Claude API is overloaded.'); return { text: 'done', session: 'busy-' + runs, cumulativeCost: 0 }; } });
-  bot.autoRetryDelayMs = 40;
-  await bot.handle(message('make the sheet')); await bot.idle();
-  const failed = store.data.tasks![0]; assert.equal(failed.status, 'failed');
-  await bot.handle(message('/taskconfirm ' + failed.id)); await bot.idle();
-  for (let i = 0; i < 40; i++) { await new Promise(r => setTimeout(r, 5)); await bot.idle(); }
-  assert.equal(runs, 2, 'one manual retry, no extra automatic copy'); assert.equal(store.data.tasks!.length, 2);
+  assert.equal(store.data.tasks![0].apiRetry?.usedTools, true);
+  const keys = bot['keys']; await keys.success(keys.list()[0].id, 'check'); await bot.idle();
+  assert.equal(runs, 2); assert.match(prompts[1], /automatic re-run after a Claude API failure \(billing error\).*already done.*do not repeat/s); assert.match(prompts[1], /run the tools$/);
+  assert.doesNotMatch(prompts[0], /Host notice/);
 });
 test('M2: billing failures still pause the queue', async () => {
   const { bot, store } = await setup({ async run(_r, emit) { await emit({ type: 'session', id: 'bill' }); throw new AgentApiError('billing_error', 'Billing'); } });
-  bot.autoRetryDelayMs = 0;
   await bot.handle(message('make the sheet')); await bot.idle();
   assert.equal(store.data.queuePaused, true); assert.equal(store.data.tasks!.length, 1);
 });
 test('B1: an API pause records why, queues new messages and resumes when a key works again; owner pauses stay', async () => {
-  let runs = 0;
-  const { bot, store, replies } = await setup({ async run(_r, emit) { runs++; await emit({ type: 'session', id: 'bill-' + runs }); if (runs === 1) throw new AgentApiError('billing_error', 'Billing'); return { text: 'done', session: 'bill-' + runs, cumulativeCost: 0 }; } });
-  bot.autoRetryDelayMs = 0;
+  let runs = 0; const prompts: string[] = [];
+  const { bot, store, replies } = await setup({ async run(r, emit) { runs++; prompts.push(r.prompt); await emit({ type: 'session', id: 'bill-' + runs }); if (runs === 1) throw new AgentApiError('billing_error', 'Billing'); return { text: 'done', session: 'bill-' + runs, cumulativeCost: 0 }; } });
   await bot.handle(message('make the sheet')); await bot.idle();
   assert.equal(store.data.queuePaused, true); assert.equal(store.data.queuePauseReason, 'api:billing_error');
   await bot.handle(message('second job')); await bot.idle();
-  assert.equal(runs, 1); assert.equal(store.data.tasks!.at(-1)!.status, 'queued'); assert.ok(replies.some(r => /paused after a Claude API problem \(billing error\).*queued/i.test(r)));
+  assert.equal(runs, 1); assert.equal(store.data.tasks!.at(-1)!.status, 'queued'); assert.ok(replies.some(r => /Saved\. Claude credits ran out \(billing error\).*runs automatically/i.test(r)));
   const keys = bot['keys']; await keys.success(keys.list()[0].id, 'check'); await bot.idle();
-  assert.ok(!store.data.queuePaused); assert.equal(store.data.queuePauseReason, undefined); assert.equal(runs, 2); assert.equal(store.data.tasks!.at(-1)!.status, 'completed');
-  assert.ok(replies.some(r => /key works again.*resumed/i.test(r)));
+  assert.ok(!store.data.queuePaused); assert.equal(store.data.queuePauseReason, undefined); assert.equal(runs, 3);
+  assert.match(prompts[1], /make the sheet$/, 'the saved task runs first'); assert.equal(prompts[2], 'second job');
+  assert.ok(store.data.tasks!.every(t => t.status === 'completed'));
+  assert.ok(replies.some(r => /Claude API works again\. Running your saved task now: “make the sheet” · then 1 more queued message/.test(r)));
   await bot.automation.setPaused(true); await keys.success(keys.list()[0].id, 'check'); assert.equal(store.data.queuePaused, true, 'an owner pause is never lifted automatically');
 });
 
