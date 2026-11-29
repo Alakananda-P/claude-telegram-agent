@@ -8,8 +8,13 @@ import { button, type Buttons } from './ui.js';
 export class GoogleError extends Error {}
 class GoogleOAuthError extends GoogleError { constructor(readonly code: string, message: string) { super(message); } }
 
-export const SCOPES = ['openid', 'email', 'https://www.googleapis.com/auth/gmail.modify', 'https://www.googleapis.com/auth/drive', 'https://www.googleapis.com/auth/calendar.events'];
-const SCOPE_NAMES: Record<string, string> = { openid: 'openid', email: 'email', 'https://www.googleapis.com/auth/userinfo.email': 'email', 'https://www.googleapis.com/auth/gmail.modify': 'gmail', 'https://www.googleapis.com/auth/drive': 'drive', 'https://www.googleapis.com/auth/calendar.events': 'calendar' };
+const AUTH = 'https://www.googleapis.com/auth/';
+/** Every scope google_connect requests (old and new; include_granted_scopes keeps earlier grants). */
+export const SCOPES = ['openid', 'email', AUTH + 'gmail.modify', AUTH + 'drive', AUTH + 'calendar.events', AUTH + 'youtube', AUTH + 'photospicker.mediaitems.readonly', AUTH + 'photoslibrary.appendonly', AUTH + 'photoslibrary.readonly.appcreateddata'];
+const SCOPE_NAMES: Record<string, string> = { openid: 'openid', email: 'email', [AUTH + 'userinfo.email']: 'email', [AUTH + 'gmail.modify']: 'gmail', [AUTH + 'drive']: 'drive', [AUTH + 'calendar.events']: 'calendar', [AUTH + 'youtube']: 'youtube', [AUTH + 'photospicker.mediaitems.readonly']: 'photos-picker', [AUTH + 'photoslibrary.appendonly']: 'photos-upload', [AUTH + 'photoslibrary.readonly.appcreateddata']: 'photos-albums' };
+/** Short names reported by google_status as grantedScopes / missingScopes. */
+export const SCOPE_LABELS = ['gmail', 'drive', 'calendar', 'email', 'youtube', 'photos-picker', 'photos-upload', 'photos-albums'];
+export function scopeLabel(scope: string): string { return SCOPE_NAMES[scope] ?? scope.replace(/^https:\/\/www\.googleapis\.com\/auth\//, ''); }
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth', TOKEN_URL = 'https://oauth2.googleapis.com/token', REVOKE_URL = 'https://oauth2.googleapis.com/revoke', USERINFO_URL = 'https://openidconnect.googleapis.com/v1/userinfo';
 const GMAIL = 'https://gmail.googleapis.com/gmail/v1/users/me', GMAIL_UPLOAD = 'https://gmail.googleapis.com/upload/gmail/v1/users/me';
 const DRIVE = 'https://www.googleapis.com/drive/v3', DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
@@ -20,14 +25,14 @@ export const MAIL_ATTACHMENT_LIMIT = 20_000_000, MAIL_ENCODED_LIMIT = 25_000_000
 
 export const SETUP_STEPS = [
   '1. Open console.cloud.google.com and create (or pick) a project.',
-  '2. APIs & Services > Library: enable Gmail API, Google Drive API and Google Calendar API.',
+  '2. APIs & Services > Library: enable Gmail API, Google Drive API, Google Calendar API, YouTube Data API v3, Photos Picker API and Photos Library API.',
   '3. Google Auth Platform (OAuth consent screen): choose External, add your own Gmail address as a test user, then Audience > Publish app ("In production"). In "Testing" Google expires the sign-in after 7 days. The "unverified app" warning is fine for personal use.',
   '4. Clients > Create client > Application type "Desktop app" > Create, then Download JSON.',
   '5. Send that JSON file here as a document (keep its client_secret_….json name; do not rename it to credentials.json) and ask me to set up Google.',
   '6. Tap "Sign in with Google" in the message I send, allow access, then copy the full http://localhost/… address from the browser and paste it here.',
 ].join('\n');
 const RECONNECT = 'Google sign-in expired or was revoked (invalid_grant), so the Google tools are disconnected. Reconnect with google_connect. If the OAuth consent screen is still in "Testing", Google expires the sign-in after 7 days: open Google Auth Platform > Audience and tap "Publish app" (In production). The "unverified app" warning is fine for personal use.';
-const CONNECT_TEXT = 'Connect Google (Gmail, Drive, Calendar)\n\n'
+const CONNECT_TEXT = 'Connect Google (Gmail, Drive, Calendar, YouTube, Photos)\n\n'
   + '1. Tap "Sign in with Google" and choose your account.\n'
   + '2. If Google says the app is unverified, tap Advanced > Go to … (it is your own app).\n'
   + '3. Allow every requested access box.\n'
@@ -92,8 +97,8 @@ export function extractAuthCode(input: string, expectedState: string): string {
   if (!/^[0-9A-Za-z/_.~-]{10,1024}$/.test(code)) throw new GoogleError('Paste the full http://localhost/… address (or its code= value) from the browser.');
   return code;
 }
-function scopeNames(scope = ''): string[] { return [...new Set(scope.split(/\s+/).filter(Boolean).map(s => SCOPE_NAMES[s] ?? s.replace(/^https:\/\/www\.googleapis\.com\/auth\//, '')))]; }
-function missingScopes(scope = ''): string[] { const granted = new Set(scopeNames(scope)); return ['gmail', 'drive', 'calendar', 'email'].filter(s => !granted.has(s)); }
+function scopeNames(scope = ''): string[] { return [...new Set(scope.split(/\s+/).filter(Boolean).map(scopeLabel))]; }
+function missingScopes(scope = ''): string[] { const granted = new Set(scopeNames(scope)); return SCOPE_LABELS.filter(s => !granted.has(s)); }
 
 // ---------- MIME ----------
 const EMAIL = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
@@ -272,7 +277,8 @@ export function safeFileName(name: string): string {
 export async function saveProjectTmp(root: string, folder: string, filename: string, bytes: Uint8Array): Promise<string> {
   const base = await realpath(root);
   let dir = base;
-  for (const part of ['tmp', folder]) {
+  for (const part of ['tmp', ...folder.split('/')]) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(part)) throw new PathAccessError('Downloads go only into a plain folder under the project tmp/.');
     dir = path.join(dir, part);
     await mkdir(dir, { mode: 0o700 }).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'EEXIST') throw e; });
     const info = await lstat(dir);
@@ -292,7 +298,7 @@ export class GoogleService {
   readonly dir: string;
   now: () => number = Date.now;
   private client?: ClientFile;
-  private token?: TokenFile;
+  protected token?: TokenFile;
   private loaded?: Promise<void>;
   private access?: { token: string; expires: number };
   private refreshing?: Promise<string>;
@@ -301,7 +307,7 @@ export class GoogleService {
   private approvals = new Map<string, Approval>();
   private recent: Outcome[] = [];
 
-  constructor(dataDir: string, private host: GoogleHost, private secrets: string[] = []) { this.dir = googleSecretDir(dataDir); }
+  constructor(dataDir: string, protected host: GoogleHost, private secrets: string[] = []) { this.dir = googleSecretDir(dataDir); }
 
   /** Configured secrets plus every Google credential this service holds. */
   private redactions(): string[] { return [...this.secrets, this.client?.client_secret, this.token?.refresh_token, this.access?.token, this.pendingAuth?.verifier, this.code].filter((s): s is string => !!s && s.length > 5); }
@@ -309,7 +315,7 @@ export class GoogleService {
   private iso(ms = this.now()): string { return new Date(ms).toISOString(); }
 
   // ----- private storage (dir 0700, files 0600) -----
-  private async load(): Promise<void> {
+  protected async load(): Promise<void> {
     this.loaded ??= (async () => {
       const read = async <T>(name: string): Promise<T | undefined> => {
         try { return JSON.parse(await readFile(path.join(this.dir, name), 'utf8')) as T; }
@@ -377,14 +383,14 @@ export class GoogleService {
       throw error;
     }
   }
-  private async api(url: string, init: RequestInit, label: string, timeoutMs = 60_000): Promise<Response> {
+  protected async api(url: string, init: RequestInit, label: string, timeoutMs = 60_000): Promise<Response> {
     const call = async () => this.send(url, { ...init, headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${await this.accessToken()}` } }, label, timeoutMs);
     let response = await call();
     if (response.status === 401) { this.access = undefined; response = await call(); }
     if (!response.ok) throw await this.apiError(response, label);
     return response;
   }
-  private async json(url: string, label: string, init: RequestInit = {}): Promise<Json> {
+  protected async json(url: string, label: string, init: RequestInit = {}): Promise<Json> {
     const response = await this.api(url, init, label);
     if (response.status === 204) return {};
     return await response.json().catch(() => ({})) as Json;
@@ -401,7 +407,7 @@ export class GoogleService {
       : response.status === 429 || response.status >= 500 ? ' Google is busy; retry shortly.' : '';
     return new GoogleError(this.clean(`${label} failed (HTTP ${response.status}${reasons[0] ? ', ' + reasons[0] : ''})${message ? ': ' + message : ''}.${hint}`));
   }
-  private async readCapped(response: Response, limit: number, label: string): Promise<Buffer> {
+  protected async readCapped(response: Response, limit: number, label: string): Promise<Buffer> {
     const declared = Number(response.headers.get('content-length') ?? 0);
     if (declared > limit) throw new GoogleError(`${label}: the file is larger than ${megabytes(limit)}.`);
     if (!response.body) return Buffer.from(await response.arrayBuffer());
@@ -415,7 +421,7 @@ export class GoogleService {
     }
     return Buffer.concat(chunks);
   }
-  private assertNoCredentials(parts: (string | Uint8Array | undefined)[]): void {
+  protected assertNoCredentials(parts: (string | Uint8Array | undefined)[]): void {
     for (const part of parts) if (part !== undefined && credentialContent(Buffer.from(part), this.redactions())) throw new GoogleError('This content appears to contain an API key, token or saved credential, so it was not sent to Google. Remove the credential first.');
   }
 
@@ -441,7 +447,7 @@ export class GoogleService {
     const link = { text: 'Sign in with Google', url: request.url } as unknown as Buttons[number][number];
     try { await this.host.panel(CONNECT_TEXT, [[link]], 'google-connect', SIGN_IN_MS); }
     catch { this.pendingAuth = undefined; throw new GoogleError('The sign-in button could not be sent to Telegram. Try again.'); }
-    return { signInButtonSent: true, expiresInMinutes: 15, scopes: ['gmail', 'drive', 'calendar', 'email'], next: 'Wait for the owner to paste the full http://localhost/… address from the browser, then call google_finish with it. Never ask for the Google password.' };
+    return { signInButtonSent: true, expiresInMinutes: 15, scopes: SCOPE_LABELS, next: 'Wait for the owner to paste the full http://localhost/… address from the browser, then call google_finish with it. Never ask for the Google password.' };
   }
   async finish(input: string): Promise<Json> {
     const client = await this.requireClient();
@@ -484,7 +490,7 @@ export class GoogleService {
       connectedAt: t?.connected_at ?? null, lastRefresh: t?.last_refresh ?? null, disconnected: t?.disconnected ?? null,
       signInPending: this.pendingAuth ? { expiresAt: this.iso(this.pendingAuth.expires) } : null,
       approvals: { pending: [...this.approvals.values()].map(a => ({ id: a.id, kind: a.kind, label: a.label, expiresAt: this.iso(a.expires) })), recent: this.recent },
-      ...(!this.client ? { setup: SETUP_STEPS } : !connected ? { next: t?.disconnected ? RECONNECT : 'Call google_connect to send the owner a "Sign in with Google" button.' } : {}),
+      ...(!this.client ? { setup: SETUP_STEPS } : !connected ? { next: t?.disconnected ? RECONNECT : 'Call google_connect to send the owner a "Sign in with Google" button.' } : missingScopes(t!.scope).length ? { next: `Not granted yet: ${missingScopes(t!.scope).join(', ')}. Tools needing them fail until the owner signs in again: call google_connect (it asks for every permission, old and new) and ask the owner to tick every box. Tools whose permissions are granted keep working meanwhile.` } : {}),
     };
   }
   async disconnect(forgetClient = false): Promise<Json> {
@@ -508,7 +514,7 @@ export class GoogleService {
   }
   private async close(a: Approval, status: Outcome['status'], result?: string): Promise<void> { this.approvals.delete(a.id); this.remember(a, status, result); await this.host.dismiss('google-' + a.id).catch(() => {}); }
   private prune(): void { for (const a of [...this.approvals.values()]) if (a.expires <= this.now()) void this.close(a, 'expired'); }
-  private async stage(kind: string, label: string, title: string, details: string, run: () => Promise<string>): Promise<Json> {
+  protected async stage(kind: string, label: string, title: string, details: string, run: () => Promise<string>): Promise<Json> {
     this.prune();
     if (this.approvals.size >= 10) throw new GoogleError('Ten Google actions are already waiting for the owner. Ask the owner to approve or cancel them first.');
     let id: string; do id = randomBytes(4).toString('hex'); while (this.approvals.has(id));

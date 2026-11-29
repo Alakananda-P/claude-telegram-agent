@@ -9,6 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { GoogleService, authorizationRequest, extractAuthCode, parseClient, buildMime, parseAddresses, decodeHeader, driveExport, driveQuery, calendarWindow, eventTimes, toRfc3339, messageContent, htmlToText, saveProjectTmp, SCOPES, type GoogleHost } from '../src/google.js';
 import { GOOGLE_TOOL_NAMES, GOOGLE_PROMPT } from '../src/google-tools.js';
+import { GoogleSuite } from '../src/google-more.js';
 import { workspaceServer, WORKSPACE_TOOL_NAMES, AUTO_WORKSPACE_TOOL_NAMES } from '../src/workspace-tools.js';
 import { protectedInput, protectedPath, protectDirectory, googleSecretDir, safeFile, PathAccessError } from '../src/safety.js';
 import { Controller } from '../src/controller.js';
@@ -53,7 +54,7 @@ async function connected(t: test.TestContext, extra: Route[] = []) {
   const routes: Route[] = [...extra, tokenRoute(), userinfoRoute];
   const calls = mockFetch(t, routes);
   const { host, panels, says, dismissed } = fakeHost();
-  const service = new GoogleService(dataDir, host, ['configured-secret-value']);
+  const service = new GoogleSuite(dataDir, host, ['configured-secret-value']);
   await service.setup(root, 'uploads/a1-client_secret_987654.json');
   await service.connect();
   const url = new URL((panels.at(-1)!.buttons[0][0] as unknown as { url: string }).url);
@@ -117,7 +118,7 @@ test('setup stores a private client file, deletes the upload and never echoes th
   await assert.rejects(service.finish(`http://localhost/?state=${'0'.repeat(32)}&code=4%2Fabcdefghijkl`), /state mismatch/);
   assert.equal(calls.length, 0);
   const done = await service.finish(`http://localhost/?state=${link.searchParams.get('state')}&code=4%2F0AbCdEfGhIjKlMnOp&scope=x`);
-  assert.equal(done.connected, true); assert.equal(done.account, 'owner@example.com'); assert.deepEqual(done.missingScopes, []);
+  assert.equal(done.connected, true); assert.equal(done.account, 'owner@example.com'); assert.deepEqual(done.missingScopes, ['youtube', 'photos-picker', 'photos-upload', 'photos-albums']);
   const exchange = new URLSearchParams(calls[0].body);
   assert.equal(exchange.get('grant_type'), 'authorization_code'); assert.equal(exchange.get('code'), '4/0AbCdEfGhIjKlMnOp');
   assert.equal(exchange.get('redirect_uri'), 'http://localhost'); assert.equal(exchange.get('client_secret'), CLIENT_SECRET);

@@ -103,3 +103,15 @@ test('a failed live reply sends nothing and adds no note; the steer still reache
     assert.equal(fixture.replies.length, before);
   } finally { fixture.release(); await fixture.bot.idle(); }
 });
+
+test('W48-08: live replies are told they cannot see helper, job or task state and must not claim it stopped or finished', async () => {
+  const config = loadConfig(env(await mkdtemp(path.join(tmpdir(), 'tg-live-'))));
+  let options!: Options; let prompt = '';
+  const capture: QueryFactory = (args) => { prompt = String(args.prompt); return factory([result], o => { options = o; })(args); };
+  await new LiveSteerResponder(config, undefined, capture).reply({ session: 's', cwd: config.dataDir, model: 'm', text: 'helper ruk gaya kya?' }, new AbortController().signal);
+  const append = (options.systemPrompt as { append: string }).append;
+  for (const text of [prompt, append]) {
+    assert.match(text, /cannot see the live state of helpers, background jobs or the running task/);
+    assert.match(text, /never say that a helper, job or the task stopped, paused, failed, crashed or finished/);
+  }
+});

@@ -40,7 +40,7 @@ import type { ProjectToolContext } from './project-tools.js';
 import { ProjectUI, type ProjectTab } from './project-ui.js';
 import { Games, type PlayInput } from './games.js';
 import type { PollAnswer } from './polling.js';
-import { GoogleService } from './google.js';
+import { GoogleSuite } from './google-more.js';
 import type { GoogleToolContext } from './google-tools.js';
 
 interface ProjectChange { action: 'switch' | 'archive' | 'trash'; project: string; continueTask?: string }
@@ -364,11 +364,11 @@ export class Controller {
       say: text => this.say(text),
     }, this.config.owner, this.store);
   }
-  private google?: GoogleService;
+  private google?: GoogleSuite;
   /** Google tools (GOOGLE_TOOLS, default on). Sign-in and approval panels are host-only: the model can never press Approve. */
-  googleService(): GoogleService | undefined {
+  googleService(): GoogleSuite | undefined {
     if (this.config.googleTools === false) return undefined;
-    return this.google ??= new GoogleService(this.config.dataDir, {
+    return this.google ??= new GoogleSuite(this.config.dataDir, {
       panel: async (text, buttons, scope, ttlMs) => { if (!this.messenger.panel) throw new Error('Panels are unavailable.'); await this.messenger.panel(this.config.owner, redact(text, configSecrets(this.config)), buttons, undefined, scope, ttlMs); },
       dismiss: scope => this.dismiss(scope),
       say: (text, persistent) => this.say(text, persistent),
