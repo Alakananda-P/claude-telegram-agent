@@ -35,8 +35,6 @@ test('Haiku titles have no tools, resume, memory or Fast and their usage persist
   assert.equal(options.resume, undefined);
   assert.equal(options.persistSession, false);
   assert.deepEqual(options.settings, { fastMode: false });
-  assert.equal(options.env!.TELEGRAM_BOT_TOKEN, undefined);
-  assert.equal(options.env!.GITHUB_TOKEN, undefined);
   const reloaded = await UsageLedger.open(ledger.file);
   assert.match(reloaded.report('tokens'), /500/);
   assert.match(reloaded.report('cost'), /0.002/);

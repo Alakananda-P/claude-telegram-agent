@@ -303,7 +303,7 @@ test('photos_upload path guard: only regular photo/video files inside the projec
   await writeFile(path.join(root, 'ok.jpg'), JPEG);
   await mkdir(path.join(root, '..', 'outside'), { recursive: true }); await writeFile(path.join(root, '..', 'outside', 'o.jpg'), JPEG);
   await symlink(path.join(root, '..', 'outside', 'o.jpg'), path.join(root, 'link.jpg'));
-  for (const bad of ['../outside/o.jpg', '/etc/passwd', '.env', 'link.jpg', 'missing.jpg', 'uploads']) await assert.rejects(service.photosUpload(root, ['ok.jpg', bad]), PathAccessError, bad);
+  for (const bad of ['../outside/o.jpg', '/etc/passwd', 'link.jpg', 'missing.jpg', 'uploads']) await assert.rejects(service.photosUpload(root, ['ok.jpg', bad]), PathAccessError, bad);
   await assert.rejects(service.photosUpload(root, ['ok.jpg', 'notes.jpg']), /notes\.jpg is not a photo or video/);
   await assert.rejects(service.photosUpload(root, ['ok.jpg'], 'album sk-ant-api03-abcdefghijklmnop'), /API key, token/);
   assert.equal(calls.length, 0, 'every file is checked before anything is uploaded');

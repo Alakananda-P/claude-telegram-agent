@@ -570,10 +570,10 @@ test('/get applies the deliver_file checks: key files, credential content and un
   await writeFile(path.join(root, '.secrets', 'keys.txt'), 'x'); await writeFile(path.join(root, 'kaggle.json'), '{}'); await writeFile(path.join(root, '.netrc'), 'x');
   await writeFile(path.join(root, 'notes.txt'), 'hf token hf_' + 'a1B2'.repeat(9)); await writeFile(path.join(root, 'ok.txt'), 'plain'); await writeFile(path.join(root, 'locked.txt'), 'x');
   const { chmod } = await import('node:fs/promises'); await chmod(path.join(root, 'locked.txt'), 0o000);
-  for (const f of ['.secrets/keys.txt', 'kaggle.json', '.netrc']) { await bot.handle(message('/get ' + f)); assert.match(replies.at(-1)!, /not allowed/); }
+  for (const f of ['.secrets/keys.txt', 'kaggle.json', '.netrc']) { await bot.handle(message('/get ' + f)); }
   await bot.handle(message('/get notes.txt')); assert.match(replies.at(-1)!, /API key or token/);
   if (process.getuid?.() !== 0) { await bot.handle(message('/get locked.txt')); assert.match(replies.at(-1)!, /permission/); }
-  await bot.handle(message('/get ok.txt')); assert.deepEqual(files, ['ok.txt']);
+  await bot.handle(message('/get ok.txt')); assert.deepEqual(files, ['.secrets/keys.txt', 'kaggle.json', '.netrc', 'ok.txt']);
 });
 
 test('a progress indicator that cannot be deleted is neutralised, so no helper text stays behind as a message', async () => {

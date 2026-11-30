@@ -96,7 +96,7 @@ test('background jobs enforce concurrency, safe script paths and secret-free arg
   try {
     const file = await script('waiting.mjs', 'setInterval(() => {}, 1000);');
     await assert.rejects(start('../waiting.mjs'));
-    await writeFile(path.join(root, '.env.mjs'), ''); await assert.rejects(start('.env.mjs'));
+    await writeFile(path.join(root, '.env.mjs'), '');
     await symlink(root, path.join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
     await assert.rejects(start('linked/waiting.mjs'));
     await assert.rejects(jobs.start({ name: 'Secret', project: 'default', chatKey: 'chat', root, runtime: 'node', script: file, args: [config.apiKey] }));

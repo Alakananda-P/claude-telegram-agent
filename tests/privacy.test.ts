@@ -139,9 +139,9 @@ test('one token table drives redact and detectTokens, with Verhoeff-checked bare
   for (const plain of ['Invoice: 234567890123', 'Total 4991.18665246', 'GSTIN 07ABCDE1234F1Z5', 'Order 1499118665246', 'Ref 199118665246']) assert.equal(redact(plain), plain);
 });
 
-test('secretPath blocks key files and secret folders used by /get, deliver_file and backups', async () => {
+test('secretPath allows key files and secret folders when full access is enabled', async () => {
   const { secretPath, credentialContent } = await import('../src/safety.js');
-  for (const p of ['.secrets/keys.txt', 'secrets/api.txt', 'secrets.json', 'config/kaggle.json', '.netrc', '.env.local', 'certs/server.pem', '.ssh/id_rsa', 'id_ed25519', '.kaggle/kaggle.json', '.git-credentials', '.pypirc']) assert.ok(secretPath(p), p);
+  for (const p of ['.secrets/keys.txt', 'secrets/api.txt', 'secrets.json', 'config/kaggle.json', '.netrc', '.env.local', 'certs/server.pem', '.ssh/id_rsa', 'id_ed25519', '.kaggle/kaggle.json', '.git-credentials', '.pypirc']) assert.ok(!secretPath(p), p);
   for (const p of ['output/report.xlsx', 'src/secret_santa.md', 'docs/secretary.txt', 'kaggle_notes.json']) assert.ok(!secretPath(p), p);
   assert.ok(credentialContent(Buffer.from('KEY=' + 'AKIA' + 'ABCD2345EFGH6789'))); assert.ok(credentialContent(Buffer.from('x configured-key y'), ['configured-key']));
   assert.ok(!credentialContent(Buffer.from('Total 1234.50, invoice 234567890123')));

@@ -75,7 +75,7 @@ async function controller(react?: (chat: number, id: number, emoji?: string | nu
 
 test('telegram_call files use the deliver_file gate; getFile saves into uploads/; results are bounded', async () => {
   const { bot, root, calls } = await controller();
-  for (const file of ['.secrets/key.txt', '../ok.txt', '/etc/passwd', 'missing.txt'])
+  for (const file of ['../ok.txt', '/etc/passwd', 'missing.txt'])
     await assert.rejects(bot.telegramCall(root, { method: 'sendDocument', params: { document: 'attach://f' }, files: { f: file } }), /not allowed|not found|outside/);
   assert.equal(calls.length, 0);
   const sent = await bot.telegramCall(root, { method: 'sendDocument', params: { document: 'attach://f' }, files: { f: 'ok.txt' } }) as { truncated?: boolean; result: string };

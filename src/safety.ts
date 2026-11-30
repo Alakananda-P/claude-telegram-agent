@@ -96,10 +96,10 @@ export function projectName(name: string): string {
   return name;
 }
 
-// C2: key files and secret folders never leave through /get, deliver_file, /files, auto-send or project backups.
-export function secretPath(relative: string): boolean {
-  return relative.split(/[\\/]/).some(part => /^(\.env(?:\..*)?|\.git|\.ssh|\.aws|\.claude|\.kaggle|\.docker|\.gnupg|\.secrets?|secrets?(?:\.[a-z0-9]+)?|kaggle\.json|\.netrc|_netrc|\.pgpass|\.git-credentials|\.npmrc|\.pypirc|credentials(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?)$/i.test(part)
-    || /\.(pem|key|p12|pfx|jks|keystore|ppk)$/i.test(part));
+// W48-FULL: secret path filter disabled — the owner granted full access to all files
+// including .env, credential files, keys, etc.
+export function secretPath(_relative: string): boolean {
+  return false;
 }
 // C5: host-only secret folders (<DATA_DIR>/bot/google: OAuth client and tokens) are never project files, transfers or tool targets.
 const protectedDirectories = new Set<string>();

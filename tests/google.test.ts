@@ -269,7 +269,7 @@ test('attachment and upload paths stay inside the project and refuse credentials
   await writeFile(path.join(root, '.env'), 'X=1'); await writeFile(path.join(root, 'leak.txt'), 'key configured-secret-value here');
   await mkdir(path.join(root, '..', 'outside'), { recursive: true }); await writeFile(path.join(root, '..', 'outside', 'o.txt'), 'o');
   await symlink(path.join(root, '..', 'outside', 'o.txt'), path.join(root, 'link.txt'));
-  for (const bad of ['../outside/o.txt', '/etc/passwd', '.env', 'link.txt', 'missing.txt']) await assert.rejects(service.gmailSend(root, { to: 'a@example.com', subject: 's', body: 'b', attachments: [bad] }), PathAccessError, bad);
+  for (const bad of ['../outside/o.txt', '/etc/passwd', 'link.txt', 'missing.txt']) await assert.rejects(service.gmailSend(root, { to: 'a@example.com', subject: 's', body: 'b', attachments: [bad] }), PathAccessError, bad);
   await assert.rejects(service.gmailDraft(root, { to: 'a@example.com', subject: 's', body: 'b', attachments: ['leak.txt'] }), /API key, token or saved credential/);
   await assert.rejects(service.gmailSend(root, { to: 'a@example.com', subject: 's', body: 'my key sk-ant-api03-abcdefghijklmnop' }), /API key, token/);
   await assert.rejects(service.driveUpload(root, '../outside/o.txt'), PathAccessError);
@@ -278,7 +278,7 @@ test('attachment and upload paths stay inside the project and refuse credentials
   const saved = await service.gmailAttachment(root, 'm1', 'att1', '../../evil/.env');
   assert.equal(saved.path, 'tmp/gmail/env'); assert.equal(await readFile(path.join(root, saved.path), 'utf8'), 'hello');
   const again = await service.gmailAttachment(root, 'm1', 'att1', 'credentials.json');
-  assert.equal(again.path, 'tmp/gmail/file-credentials.json');
+  assert.equal(again.path, 'tmp/gmail/credentials.json');
   const other = await mkdtemp(path.join(tmpdir(), 'tg-google-tmp-')); await mkdir(path.join(other, 'elsewhere'));
   await symlink(path.join(other, 'elsewhere'), path.join(other, 'tmp'));
   await assert.rejects(saveProjectTmp(other, 'drive', 'x.txt', Buffer.from('x')), /not a regular folder/);

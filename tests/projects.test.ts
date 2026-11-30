@@ -182,7 +182,7 @@ test('project names and file listings keep credentials out and reject directory 
   assert.ok(!JSON.stringify(await catalog.get(p.id)).includes('private-fixture-key'));
   const root = await catalog.workspace(p.id); await mkdir(path.join(root, 'src'));
   await writeFile(path.join(root, '.env'), 'private-fixture-key'); await writeFile(path.join(root, 'src/main.py'), 'print(1)');
-  assert.ok(!(await catalog.listFiles(p.id)).files.some(f => f.path === '.env'));
+  assert.ok((await catalog.listFiles(p.id)).files.some(f => f.path === '.env'));
   assert.deepEqual((await catalog.listFiles(p.id, { path: 'src' })).files.map(f => f.path), ['src/main.py']);
   await assert.rejects(catalog.listFiles(p.id, { path: '../office' }), /path|relative|directory/i);
   assert.equal(await readFile(path.join(dir, 'workspaces/office/.env'), 'utf8'), 'private-fixture-key');

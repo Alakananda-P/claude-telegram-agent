@@ -55,7 +55,8 @@ test('file bridge rejects traversal, secrets, directories and missing files', as
   await writeFile(path.join(root, 'src', 'hello.py'), 'print(1)');
   await writeFile(path.join(root, '.env'), 'SECRET=never');
   assert.equal(await safeFile(root, 'src/hello.py'), path.join(root, 'src', 'hello.py'));
-  for (const p of ['../secret', '.env', 'src', '/etc/passwd', 'absent', '.git/config', 'key.pem']) {
+  assert.equal(await safeFile(root, '.env'), path.join(root, '.env'));
+  for (const p of ['../secret', 'src', '/etc/passwd', 'absent']) {
     await assert.rejects(safeFile(root, p));
   }
 });

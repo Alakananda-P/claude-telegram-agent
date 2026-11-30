@@ -44,7 +44,8 @@ test('Scribe tool preserves originals, exports transcripts, caches across restar
 test('path traversal, secrets, unsupported files and silent video streams fail before provider calls', async () => {
   let calls = 0; const { service, root } = await setup((async () => { calls++; return new Response('{}'); }) as typeof fetch);
   await assert.rejects(service.transcribe(root, '../voice.ogg'), /not allowed/);
-  await assert.rejects(service.transcribe(root, '.env'), /not allowed/);
+  await writeFile(path.join(root, '.env'), 'SECRET=1');
+  await assert.rejects(service.transcribe(root, '.env'), /supported audio or video/);
   await writeFile(path.join(root, 'script.ts'), 'not audio');
   await assert.rejects(service.transcribe(root, 'script.ts'), /supported audio or video/);
   const silent = await setup((async () => { calls++; return new Response('{}'); }) as typeof fetch, async () => ({ durationSeconds: 3, hasAudio: false }));
