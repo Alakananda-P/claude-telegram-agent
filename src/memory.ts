@@ -46,8 +46,12 @@ export class SharedMemory {
   }
   /** Full read for exports. Interactive tools use page(). */
   async read(topic = 'core'): Promise<string> {
+    return redact(await this.raw(topic), this.secrets);
+  }
+  /** Stored text exactly as saved, for host-side merges only; never returned to tools or messages. */
+  private async raw(topic: string): Promise<string> {
     const file = await this.ensure(topic, false);
-    return redact(await readFile(file, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; }), this.secrets);
+    return readFile(file, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
   }
   async page(topic = 'core', offset = 0, limit = 8000) {
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 16000) throw new MemoryError('Use a nonnegative memory offset and a page size of 1-16000 characters.');
@@ -158,7 +162,8 @@ export class SharedMemory {
     await this.serialized(async () => {
       const pending = new Map<string, string>();
       for (const entry of entries) {
-        const existing = pending.get(entry.topic) ?? await this.read(entry.topic);
+        // R2-8: merge into the stored text, not its redacted view, so a restore never rewrites existing notes as [REDACTED].
+        const existing = pending.get(entry.topic) ?? await this.raw(entry.topic);
         if (!entry.text.trim() || existing.includes(entry.text.trim())) continue;
         pending.set(entry.topic, existing.trim() ? existing.trimEnd() + '\n\n' + entry.text : entry.text);
       }

@@ -369,11 +369,24 @@ test('a plan-mode request starts the SDK in plan mode and the init guard follows
   await assert.rejects(new ClaudeRunner(config, factory([{ ...init, permissionMode: 'plan' }, result])).run({ prompt: 'x', cwd: '/work' }, () => {}, new AbortController()), /configuration/i);
 });
 
-test('runner passes exact requested settings, resume, limits and a filtered child environment', async () => {
+test('runner passes exact requested settings, resume, limits and the full child environment minus the bot token name, DATA_DIR and NODE_ENV', async () => {
   const events: AgentEvent[] = [];
   let options!: Options;
   const runner = new ClaudeRunner(config, factory([init, result], o => { options = o; }));
-  const output = await runner.run({ prompt: 'Write code', cwd: '/work', session: 'old-session' }, e => { events.push(e); }, new AbortController());
+  const saved = { DATA_DIR: process.env.DATA_DIR, NODE_ENV: process.env.NODE_ENV, TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN, R2_PASSTHROUGH: process.env.R2_PASSTHROUGH };
+  Object.assign(process.env, { DATA_DIR: '/data', NODE_ENV: 'production', TELEGRAM_BOT_TOKEN: config.token, R2_PASSTHROUGH: 'kept' });
+  let output;
+  try { output = await runner.run({ prompt: 'Write code', cwd: '/work', session: 'old-session' }, e => { events.push(e); }, new AbortController()); }
+  finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+  // Owner decision (ab3efb7): full access, so every other variable passes through.
+  assert.equal(options.env?.R2_PASSTHROUGH, 'kept'); assert.equal(options.env?.PATH, process.env.PATH);
+  // R2-1: the token only under a non-standard name (no accidental getUpdates poller), no live DATA_DIR, no NODE_ENV=production.
+  assert.ok('TELEGRAM_BOT_TOKEN' in options.env! && options.env!.TELEGRAM_BOT_TOKEN === undefined, 'TELEGRAM_BOT_TOKEN is removed');
+  assert.ok(options.env?.MYRA_TELEGRAM_BOT_TOKEN === config.token, 'the bot token is exposed as MYRA_TELEGRAM_BOT_TOKEN');
+  assert.ok(options.env!.DATA_DIR === undefined && options.env!.NODE_ENV === undefined, 'DATA_DIR and NODE_ENV are removed');
+  assert.ok(!Object.entries(options.env!).some(([k, v]) => k !== 'MYRA_TELEGRAM_BOT_TOKEN' && v === config.token), 'no other variable carries the bot token');
+  assert.match((options.systemPrompt as { append: string }).append, /MYRA_TELEGRAM_BOT_TOKEN.*never call getUpdates, setWebhook/);
+  assert.match((options.systemPrompt as { append: string }).append, /render_env_change/);
   assert.equal(options.model, 'claude-opus-5-5');
   assert.deepEqual(options.settings, { fastMode: true });
   assert.equal(options.includePartialMessages, true);
@@ -383,13 +396,12 @@ test('runner passes exact requested settings, resume, limits and a filtered chil
   assert.equal(options.maxBudgetUsd, undefined);
   assert.equal(options.maxTurns, 50);
   assert.equal(options.allowDangerouslySkipPermissions, undefined);
-  assert.equal(options.env?.TELEGRAM_BOT_TOKEN, undefined);
   assert.equal(options.env?.ANTHROPIC_API_KEY, 'test-only-not-real');
-  assert.equal(options.env?.ANTHROPIC_BASE_URL, undefined);
+  assert.equal(options.env?.CLAUDE_CODE_OAUTH_TOKEN, undefined);
   assert.deepEqual(options.settingSources, []);
   assert.equal(options.strictMcpConfig, true);
-  assert.equal(output.text, 'Created hello.py');
-  assert.equal(output.session, 'session-1');
+  assert.equal(output!.text, 'Created hello.py');
+  assert.equal(output!.session, 'session-1');
   assert.ok(events.some(e => e.type === 'session' && e.id === 'session-1'));
 });
 
@@ -416,6 +428,12 @@ test('runner reports SDK failures without exposing raw error text', async () => 
   const failure = { ...result, subtype: 'error_during_execution', is_error: true, errors: ['secret-value'], result: undefined };
   await assert.rejects(new ClaudeRunner(config, factory([init, failure])).run({ prompt: 'x', cwd: '/work' }, e => { seen.push(e); }, new AbortController()), /error_during_execution/);
   assert.ok(seen.some(e => e.type === 'usage' && e.cost === 0.1));
+});
+
+test('a run that hits MAX_TURNS says so plainly instead of blaming account access', async () => {
+  const hit = { ...result, subtype: 'error_max_turns', is_error: true, errors: [], result: undefined };
+  await assert.rejects(new ClaudeRunner(config, factory([init, hit])).run({ prompt: 'x', cwd: '/work' }, () => {}, new AbortController()),
+    (error: Error) => new RegExp(`all ${config.maxTurns} steps allowed \\(MAX_TURNS\\)`).test(error.message) && !/account access/.test(error.message));
 });
 
 test('synthetic API failures report authentication or billing instead of a false model change, and keep accounting', async () => {

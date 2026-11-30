@@ -6,7 +6,10 @@ export interface Deploy { id: string; commit: string; status: string }
 /** Saved when the owner confirms /update. */
 export interface UpdateRecord { previousDeployId: string; previousCommit: string; targetCommit: string; deployId?: string; startedAt: string; result?: string; reportedAt?: string; rollbackDeployId?: string; rollbackAt?: string }
 /** What the controller needs; the fake in tests implements the same calls. */
-export type Updates = Pick<UpdateClient, 'liveDeploy' | 'mainCommit' | 'changes' | 'backup' | 'deploy' | 'deployStatus' | 'rollback'>;
+export type Updates = Pick<UpdateClient, 'liveDeploy' | 'mainCommit' | 'compare' | 'pendingDeploy' | 'changes' | 'backup' | 'deploy' | 'deployStatus' | 'rollback'>;
+/** GitHub compare status of `head` relative to `base` (base...head). Only 'ahead' is an update. */
+export type CompareStatus = 'ahead' | 'behind' | 'diverged' | 'identical';
+export interface Comparison { status: CompareStatus; titles: string[] }
 export type Http = (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 
 const repoName = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
@@ -41,12 +44,20 @@ export class UpdateClient {
   private gh(path: string, method?: string, body?: unknown, allow?: number[]) { return this.call('GitHub', 'https://api.github.com' + path, method, body, allow); }
   private render(path: string, method?: string, body?: unknown) { return this.call('Render', `https://api.render.com/v1/services/${this.config.serviceId}` + path, method, body); }
 
+  /** The newest deploys, newest first. */
+  private async deploys(): Promise<Deploy[]> {
+    const { data } = await this.render('/deploys?limit=20');
+    return (Array.isArray(data) ? data : []).map(d => toDeploy((d as { deploy?: unknown })?.deploy ?? d)).filter((d): d is Deploy => !!d);
+  }
   /** The deploy that is live now. */
   async liveDeploy(): Promise<Deploy> {
-    const { data } = await this.render('/deploys?limit=20');
-    const live = (Array.isArray(data) ? data : []).map(d => toDeploy((d as { deploy?: unknown })?.deploy ?? d)).find(d => d?.status === 'live');
+    const live = (await this.deploys()).find(d => d.status === 'live');
     if (!live) throw new UpdateError('Render shows no live deploy.');
     return live;
+  }
+  /** A deploy that has not reached a final status yet (created, building, pre-deploy, update in progress), if any. */
+  async pendingDeploy(): Promise<Deploy | undefined> {
+    return (await this.deploys()).find(d => !FINAL_DEPLOY_STATUSES.includes(d.status));
   }
   async deployStatus(id: string): Promise<Deploy> {
     const deploy = toDeploy((await this.render('/deploys/' + encodeURIComponent(id))).data);
@@ -71,10 +82,22 @@ export class UpdateClient {
     if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) throw new UpdateError('GitHub returned no main commit.');
     return sha;
   }
-  /** First lines of the commit messages between two commits (at most 20). */
+  /** How `head` relates to `base` on GitHub, with the first lines of its new commit messages (at most 20). */
+  async compare(base: string, head: string): Promise<Comparison> {
+    if (!/^[0-9a-f]{7,40}$/.test(base) || !/^[0-9a-f]{7,40}$/.test(head)) throw new UpdateError('A commit id is missing, so the versions cannot be compared.');
+    const data = (await this.gh(`/repos/${this.config.sourceRepo}/compare/${base}...${head}`)).data as { status?: unknown; commits?: { commit?: { message?: unknown } }[] } | undefined;
+    const status = data?.status;
+    if (status !== 'ahead' && status !== 'behind' && status !== 'diverged' && status !== 'identical') throw new UpdateError('GitHub returned an unreadable comparison.');
+    const titles = (Array.isArray(data?.commits) ? data.commits : []).map(c => String(c?.commit?.message ?? '').split('\n')[0].slice(0, 120)).filter(Boolean).slice(-20);
+    return { status, titles };
+  }
+  /** First lines of the commit messages from `from` to `to` (at most 20). Only a newer `to` is an update:
+   * an older (behind) or diverged `to` throws instead of listing commits as if they were new. */
   async changes(from: string, to: string): Promise<string[]> {
-    const commits = ((await this.gh(`/repos/${this.config.sourceRepo}/compare/${from}...${to}`)).data as { commits?: { commit?: { message?: unknown } }[] })?.commits ?? [];
-    return commits.map(c => String(c.commit?.message ?? '').split('\n')[0].slice(0, 120)).filter(Boolean).slice(-20);
+    const { status, titles } = await this.compare(from, to);
+    if (status === 'identical') return [];
+    if (status !== 'ahead') throw new UpdateError(`Main is ${status === 'behind' ? 'older than' : 'diverged from'} the live version, so it is not an update.`);
+    return titles;
   }
 
   /** Replaces the backup repo's main with ONE commit holding the source tree at `commit`.

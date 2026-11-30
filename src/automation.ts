@@ -26,6 +26,8 @@ export interface Task {
   planMode?: boolean;
   /** W48-09: failed on a Claude API problem and saved (queued in place) for an automatic re-run. */
   apiRetry?: ApiRetry;
+  /** Finding 4: the owner's Retry made this copy (optional field; older versions ignore it). */
+  retriedAs?: string;
 }
 export interface Schedule {
   id: string; name: string; kind: Task['kind']; prompt: string; project: string; timezone: string;
@@ -33,6 +35,8 @@ export interface Schedule {
   lastRun?: string; lastStatus?: Task['status'];
   /** B5: occurrences skipped because the previous run was still queued or running. */
   skippedRuns?: number; lastSkipped?: string;
+  /** Finding 14: the owner was told about the current skip streak; cleared when a run is queued again. */
+  skipNoticed?: boolean;
 }
 export interface ScheduleInput { name: string; kind: Task['kind']; prompt: string; project: string; timezone?: string; at?: string; cron?: string; intervalMinutes?: number }
 export interface Upload { id: string; project: string; chatKey: string; path: string; name: string; photo: boolean; mediaType?: 'video' | 'animation' | 'audio' | 'voice'; receivedAt: string; batchId: string }
@@ -49,8 +53,10 @@ function next(s: Pick<Schedule, 'cron' | 'intervalMinutes' | 'at' | 'timezone'>,
   if (!s.at || !/(Z|[+-]\d\d:\d\d)$/.test(s.at) || !Number.isFinite(Date.parse(s.at))) throw new Error('Use an ISO date/time with its UTC offset.');
   return new Date(s.at).toISOString();
 }
+/** Finding 4: Retry was refused because a retry copy already exists. */
+export class RetryExistsError extends Error {}
 export class Automation {
-  /** B5: told once per skipped overlapping occurrence (short owner notice). */
+  /** B5 / finding 14: told once per skip streak of a schedule (short owner notice); later skips are only counted. */
   onSkip?: (schedule: Schedule, occurrence: string) => Promise<void> | void;
   constructor(readonly store: StateStore) { store.data.tasks ??= []; store.data.schedules ??= []; }
   taskView(query: { offset?: number; limit?: number; project?: string; status?: Task['status']; include_summary?: boolean } = {}, secrets: string[] = []) {
@@ -105,11 +111,20 @@ export class Automation {
     if (!task || task.status !== 'queued') throw new Error('Only queued tasks can be cancelled here; use Stop for a running task.');
     await this.finish(id, 'cancelled');
   }
+  /** Finding 4: the retry copy of a task, while it is still in the task list. */
+  retryOf(task: Task): Task | undefined { return task.retriedAs ? this.store.data.tasks!.find(t => t.id === task.retriedAs) : undefined; }
   async retryTask(id: string): Promise<Task> {
     const task = this.store.data.tasks!.find(t => t.id === id);
     if (!task || !['failed', 'interrupted', 'cancelled'].includes(task.status)) throw new Error('Choose a failed or interrupted task.');
     if (task.prompt === '[Deleted session]') throw new Error('This task belongs to a permanently deleted chat.');
-    return this.enqueue({ kind: task.kind, project: task.project, chatKey: task.chatKey, prompt: task.prompt, messageContext: task.messageContext ? { ...task.messageContext } : undefined, displayPrompt: task.displayPrompt, voiceInput: task.voiceInput, attachedFiles: task.attachedFiles, steers: task.steers?.map(s => ({ ...s, id: randomUUID(), status: 'preparing' })), interactive: task.interactive, settings: task.settings, ...(task.planMode ? { planMode: true } : {}) });
+    // Finding 4: a replayed Retry button must not queue a second copy.
+    const copy = this.retryOf(task);
+    if (copy) throw new RetryExistsError(`This task was already retried as ${copy.id} (${copy.status}). ${['failed', 'interrupted', 'cancelled'].includes(copy.status) ? 'Retry that copy instead.' : 'Nothing new was queued.'}`);
+    const retry = this.insert({ kind: task.kind, project: task.project, chatKey: task.chatKey, prompt: task.prompt, messageContext: task.messageContext ? { ...task.messageContext } : undefined, displayPrompt: task.displayPrompt, voiceInput: task.voiceInput, attachedFiles: task.attachedFiles, steers: task.steers?.map(s => ({ ...s, id: randomUUID(), status: 'preparing' })), interactive: task.interactive, settings: task.settings, ...(task.planMode ? { planMode: true } : {}) });
+    task.retriedAs = retry.id;
+    try { await this.store.save(); }
+    catch (error) { delete task.retriedAs; this.store.data.tasks = this.store.data.tasks!.filter(t => t !== retry); throw error; }
+    return retry;
   }
   async prioritize(id: string): Promise<void> {
     const list = this.store.data.tasks!; const i = list.findIndex(t => t.id === id && t.status === 'queued');
@@ -194,7 +209,12 @@ export class Automation {
       const occurrence = s.nextRun;
       if (!this.store.data.tasks!.some(t => t.scheduleId === s.id && ['queued', 'running'].includes(t.status))) {
         this.insert({ kind: s.kind, project: s.project, chatKey: 'schedule-' + s.id, prompt: s.prompt, scheduleId: s.id, occurrence, interactive: false }); added++;
-      } else { s.skippedRuns = (s.skippedRuns ?? 0) + 1; s.lastSkipped = occurrence; skipped.push([s, occurrence]); }
+        delete s.skipNoticed;
+      } else {
+        s.skippedRuns = (s.skippedRuns ?? 0) + 1; s.lastSkipped = occurrence;
+        // Finding 14: one notice per skip streak (e.g. a long API pause), not one per occurrence.
+        if (!s.skipNoticed) { s.skipNoticed = true; skipped.push([s, occurrence]); }
+      }
       s.lastRun = occurrence;
       if (s.cron || s.intervalMinutes) s.nextRun = next(s, now); else s.enabled = false;
       changed = true;

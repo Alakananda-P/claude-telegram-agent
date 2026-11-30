@@ -6,7 +6,7 @@ import path from 'node:path';
 import { StateStore } from './state.js';
 import { ChatArchive } from './chats.js';
 import { SharedMemory } from './memory.js';
-import { secretPath, safeFile, redact } from './safety.js';
+import { secretPath, safeFile, redact, credentialFile, credentialContent } from './safety.js';
 import { Automation } from './automation.js';
 import { ProjectCatalog } from './projects.js';
 import { projectRecordSchema, projectVisible, type ProjectRecord } from './project-state.js';
@@ -21,14 +21,32 @@ const schema = z.object({ version: z.literal(1), createdAt: date, memory: z.stri
   files: z.array(z.object({ project, path: z.string().max(512), base64: z.string().max(60000000) })).max(10000),
   bindings: z.record(id, id).optional(),
 });
+export const BACKUP_LIMIT_BYTES = 64_000_000;
+export interface BackupExport { bytes: Buffer; skipped: { project: string; path: string; reason: 'credential file' | 'contains a key or token' }[] }
 export class Backups {
+  /** Uncompressed payload limit (tests lower it). */
+  limitBytes = BACKUP_LIMIT_BYTES;
   constructor(private root: string, private key: string | undefined, private store: StateStore, private chats: ChatArchive, private memory: SharedMemory, private secrets: string[]) {}
   private cipherKey(): Buffer { if (!this.key || !/^[a-f0-9]{64}$/i.test(this.key)) throw new Error('Backup encryption key is not configured.'); return Buffer.from(this.key, 'hex'); }
-  async export(includeFiles = false): Promise<Buffer> {
+  async export(includeFiles = false): Promise<Buffer> { return (await this.exportReport(includeFiles)).bytes; }
+  /** R2-2 / R2-6: credential files are skipped and listed (never abort the whole export); the 64 MB limit is a running total, checked while chats load. */
+  async exportReport(includeFiles = false): Promise<BackupExport> {
     await new ProjectCatalog(this.root, this.store, this.secrets).initialize();
+    let size = 4096; // JSON envelope, projects and schedules are small; each part below is added as it loads.
+    const limit = (what: string) => { if (size > this.limitBytes) throw new Error(`Backup stopped early: ${what} pass the 64 MB uncompressed limit. Move old chats to Trash and purge them, or export without project files, then try again.`); };
     const chats = [];
-    for (const s of this.store.data.conversations ?? []) if (!s.trashedAt && projectVisible(this.store.data, s.project)) chats.push({ id: s.id, project: s.project, updatedAt: s.updatedAt, title: s.title, turns: (await this.chats.snapshot(s.id)).map(t => ({ role: t.role, text: t.text })) });
+    const sessions = (this.store.data.conversations ?? []).filter(s => !s.trashedAt && projectVisible(this.store.data, s.project));
+    for (const [index, s] of sessions.entries()) {
+      const chat = { id: s.id, project: s.project, updatedAt: s.updatedAt, title: s.title, turns: (await this.chats.snapshot(s.id)).map(t => ({ role: t.role, text: t.text })) };
+      size += Buffer.byteLength(JSON.stringify(chat)) + 1;
+      limit(`saved chats (${index + 1} of ${sessions.length} loaded)`);
+      chats.push(chat);
+    }
+    const savedMemory = await this.memory.snapshot();
+    size += savedMemory.reduce((n, t) => n + Buffer.byteLength(JSON.stringify(t)) + 1, 0);
+    limit('saved chats and shared memory');
     const files: { project: string; path: string; base64: string }[] = []; let total = 0;
+    const skipped: BackupExport['skipped'] = [];
     if (includeFiles) {
       const base = path.join(this.root, 'workspaces');
       for (const p of await readdir(base, { withFileTypes: true }).catch(() => [])) {
@@ -38,13 +56,16 @@ export class Backups {
           for (const e of await readdir(path.join(base, p.name, rel), { withFileTypes: true })) {
             const name = rel ? rel + '/' + e.name : e.name;
             if (e.isSymbolicLink() || secretPath(name) || ['node_modules', '.venv', 'venv', '.git', '.cache'].includes(e.name)) continue;
+            if (credentialFile(name) && (e.isFile() || e.isDirectory())) { skipped.push({ project: p.name, path: name + (e.isDirectory() ? '/' : ''), reason: 'credential file' }); continue; }
             if (e.isDirectory()) await walk(name, depth + 1);
             else if (e.isFile()) {
-              const file = await safeFile(path.join(base, p.name), name); const size = (await lstat(file)).size;
-              if (total + size > 12000000) throw new Error('Project files exceed the 12 MB backup limit. Export chats only or split project files.');
+              const file = await safeFile(path.join(base, p.name), name); const fileSize = (await lstat(file)).size;
+              if (total + fileSize > 12000000) throw new Error('Project files exceed the 12 MB backup limit. Export chats only or split project files.');
               const bytes = await readFile(file);
-              if (this.secrets.some(s => s.length > 5 && bytes.includes(Buffer.from(s)))) throw new Error('A project file contains a configured credential; remove it before exporting files.');
-              total += bytes.length; files.push({ project: p.name, path: name, base64: bytes.toString('base64') });
+              if (credentialContent(bytes, this.secrets)) { skipped.push({ project: p.name, path: name, reason: 'contains a key or token' }); continue; }
+              total += bytes.length; size += Math.ceil(bytes.length / 3) * 4 + name.length + 64;
+              limit('saved chats, memory and project files');
+              files.push({ project: p.name, path: name, base64: bytes.toString('base64') });
             }
           }
         }; await walk('', 0);
@@ -52,17 +73,16 @@ export class Backups {
     }
     const included = new Map(chats.map(s => [s.id, s.project]));
     const bindings = Object.fromEntries(Object.entries(this.store.data.bindings ?? {}).filter(([from, to]) => from !== to && included.has(from) && included.get(from) === included.get(to)));
-    const savedMemory = await this.memory.snapshot();
     const projects = this.store.data.projects!.filter(p => ['active', 'archived'].includes(p.status)).map(p => ({ ...p, name: redact(p.name, this.secrets), description: redact(p.description, this.secrets) }));
     const payload = schema.parse({ version: 1, createdAt: new Date().toISOString(), projects, memory: savedMemory.find(t => t.topic === 'core')?.text ?? '', memoryTopics: savedMemory.filter(t => t.topic !== 'core'), chats, bindings, schedules: (this.store.data.schedules ?? []).filter(s => projectVisible(this.store.data, s.project)), files });
     const plain = Buffer.from(JSON.stringify(payload));
     if (this.secrets.some(s => s.length > 5 && plain.includes(Buffer.from(s)))) throw new Error('Backup contains a configured credential; remove it from saved content before exporting.');
-    if (plain.length > 64000000) throw new Error('Backup exceeds the 64 MB uncompressed limit.');
+    if (plain.length > this.limitBytes) throw new Error('Backup exceeds the 64 MB uncompressed limit.');
     const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', this.cipherKey(), iv);
     const encrypted = Buffer.concat([cipher.update(gzipSync(plain)), cipher.final()]);
     const output = Buffer.concat([Buffer.from('CTAB1'), iv, cipher.getAuthTag(), encrypted]);
     if (output.length > 19000000) throw new Error('Encrypted backup exceeds the 19 MB limit for Telegram restore uploads.');
-    return output;
+    return { bytes: output, skipped };
   }
   decode(bytes: Buffer) {
     if (bytes.length > 49000000 || bytes.length < 34 || bytes.subarray(0, 5).toString() !== 'CTAB1') throw new Error('Invalid encrypted backup.');

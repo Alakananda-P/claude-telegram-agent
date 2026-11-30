@@ -21,6 +21,7 @@ import { ModelCatalog, fetchModels } from './models.js';
 import { PriceBook, fetchPricingPage } from './pricing.js';
 import { UpdateClient, updateConfig } from './updater.js';
 import { CrashJournal, type PreviousRun } from './crash-journal.js';
+import { upgradeSelfCheck, updateVerdict } from './upgrade-check.js';
 
 /** W48-09: set once the data folder is known; process-level handlers append to it. */
 let journal: CrashJournal | undefined;
@@ -106,40 +107,40 @@ async function main(): Promise<void> {
     // The new version after /update: Render sets RENDER_GIT_COMMIT for the running deploy.
     const runningCommit = process.env.RENDER_GIT_COMMIT?.trim();
     const updated = !!runningCommit && store.data.update?.targetCommit === runningCommit && !store.data.update.reportedAt;
-    let agentPassed: boolean | undefined;
+    let agentPassed: boolean | undefined, unverified: string | undefined;
     if (process.env.VERIFY_AGENT_ON_UPGRADE === 'true'
       && (updated || !store.data.upgradeCheck?.attempted || (store.data.upgradeCheck.checkId ?? 'initial-upgrade') !== checkId)) {
       // Explicit rollout acceptance check; one short request, once per data disk.
       // Count its usage in the same ledger and never poll Telegram twice.
       store.data.upgradeCheck = { attempted: true, passed: false, checkId };
       await store.save();
-      const probe = new AbortController();
-      const timer = setTimeout(() => probe.abort(), 90_000);
       const dir = path.join(config.dataDir, 'bot', 'verification');
       await mkdir(dir, { recursive: true, mode: 0o700 });
-      const calledTools = new Set<string>();
-      try {
-        await acceptance();
-        if (config.backupEncryptionKey) await controller.exportBackup();
-        const checks = await StateStore.open(path.join(dir, 'state.json'));
-        await new ClaudeRunner({ ...config, maxTurns: 5 }).run({
-          prompt: 'Deployment verification: call mcp__workspace__clock once, then mcp__workspace__validate_bill with one synthetic item: quantity 2, rate 10, amount 20, total 20, no uncertainty. Reply with the single word READY. Do not use other tools or read/change files.',
-          cwd: dir, memoryEnabled: false,
-          workspace: { root: dir, project: 'default', automation: new Automation(checks), deliver: async () => { throw new Error('Delivery is disabled for this probe.'); }, backup: async () => { throw new Error('Backup is disabled for this probe.'); } },
-        }, async event => {
-          if (event.type === 'effect' && event.tool) calledTools.add(event.tool);
+      // R2-9: the probe runs through the key pool (selected key); acceptance/backup/API problems only make it unverified.
+      const check = await upgradeSelfCheck({
+        acceptance, backup: config.backupEncryptionKey ? () => controller.exportBackup() : undefined,
+        runner: new ResilientRunner({ ...config, maxTurns: 5 }, store, c => new ClaudeRunner({ ...c, maxTurns: 5 }), 2000, keys),
+        request: async () => {
+          const checks = await StateStore.open(path.join(dir, 'state.json'));
+          return { prompt: 'Deployment verification: call mcp__workspace__clock once, then mcp__workspace__validate_bill with one synthetic item: quantity 2, rate 10, amount 20, total 20, no uncertainty. Reply with the single word READY. Do not use other tools or read/change files.',
+            cwd: dir, memoryEnabled: false,
+            workspace: { root: dir, project: 'default', automation: new Automation(checks), deliver: async () => { throw new Error('Delivery is disabled for this probe.'); }, backup: async () => { throw new Error('Backup is disabled for this probe.'); } } };
+        },
+        onEvent: async event => {
           if (event.type === 'usage') await ledger.recordResult(event.session, event.id, event.models, event.cost);
           if (event.type === 'step') {
             await ledger.recordStep(event.session, event.id, event.model, event.usage, event.complete);
             if (typeof event.usage.speed === 'string') store.data.upgradeCheck!.actualSpeed = event.usage.speed;
           }
           if (event.type === 'speed') store.data.lastSpeed = event.state;
-        }, probe);
-        store.data.upgradeCheck.passed = store.data.upgradeCheck.actualSpeed === 'fast' && calledTools.has('mcp__workspace__clock') && calledTools.has('mcp__workspace__validate_bill');
-      } catch { console.warn('Upgrade model check did not complete; inspect /status before a larger task.'); }
-      finally { clearTimeout(timer); await store.save(); }
-      // Self-check after /update: the agent must have run both workspace tools (speed is not required).
-      if (updated) agentPassed = calledTools.has('mcp__workspace__clock') && calledTools.has('mcp__workspace__validate_bill');
+        },
+      }).catch(() => ({ agentPassed: undefined, unverified: 'the self-check could not run', tools: new Set<string>(), speed: undefined }));
+      const calledTools = check.tools;
+      store.data.upgradeCheck.passed = store.data.upgradeCheck.actualSpeed === 'fast' && calledTools.has('mcp__workspace__clock') && calledTools.has('mcp__workspace__validate_bill');
+      await store.save().catch(() => {});
+      if (check.unverified) console.warn(`Upgrade model check unverified: ${check.unverified}. No automatic rollback.`);
+      // Self-check after /update: only a failed agent run (not an API error) rolls back; speed is not required.
+      if (updated) ({ agentPassed, unverified } = updateVerdict(check));
       console.log(`Upgrade model check: passed=${store.data.upgradeCheck.passed}; model=${config.model}; effort=${config.effort}; actualSpeed=${store.data.upgradeCheck.actualSpeed ?? 'unconfirmed'}.`);
       console.log(`Upgrade workspace tools: clock=${calledTools.has('mcp__workspace__clock')}; billValidation=${calledTools.has('mcp__workspace__validate_bill')}.`);
     }
@@ -189,7 +190,10 @@ async function main(): Promise<void> {
     }
     await controller.menu();
     // Config, state and Telegram checks passed to get here.
-    if (updated) await controller.reportUpdate(runningCommit, agentPassed);
+    if (updated) {
+      await controller.reportUpdate(runningCommit, agentPassed);
+      if (unverified) await telegram.send(config.owner, `Agent self-check unverified: ${unverified}. No automatic rollback was made; /de_update goes back if anything looks wrong.`).catch(() => {});
+    }
     await announce();
     void checkPrices();
     await controller.restartNotice(previousRun).catch(() => {});
@@ -201,7 +205,7 @@ async function main(): Promise<void> {
     keepAlive = setInterval(() => {}, 2 ** 30);
     await poll(telegram, store, message => controller.handle(message), shutdown.signal, callback => controller.callback(callback), async (_failures, outage) => {
       await telegram.send(config.owner, `Telegram connection recovered after ${Math.ceil(outage.durationMs / 1000)}s. Queued work and stored files are preserved. Check /health for the latest status.`);
-    }, {}, answer => controller.pollAnswer(answer));
+    }, { onConflict: () => telegram.send(config.owner, 'Another process is polling this bot (Telegram 409 conflict: a second getUpdates poller or a webhook uses the bot token). This bot keeps running and retries with backoff, but new messages may be delayed. Stop the other process (for example a bot clone or script started with MYRA_TELEGRAM_BOT_TOKEN) or remove its webhook.') }, answer => controller.pollAnswer(answer));
   } finally {
     clearInterval(keepAlive);
     stop();

@@ -16,7 +16,10 @@ export const keyRecordSchema = z.object({
   history: z.array(z.object({ at: z.string().datetime(), event: z.enum(['added', 'selected', 'working', 'failed', 'recovered', 'retired']), reason: reason.optional(), source: z.enum(['task', 'check', 'setup']) })),
 });
 export type KeyRecord = z.infer<typeof keyRecordSchema>;
-export type KeyProbe = (key: string, signal: AbortSignal) => Promise<{ ok: boolean; kind?: KeyReason; retryAfterMs?: number }>;
+/** model: the configured Claude model (finding 13), so the probe never depends on one hard-coded model id. */
+export type KeyProbe = (key: string, signal: AbortSignal, model?: string) => Promise<{ ok: boolean; kind?: KeyReason; retryAfterMs?: number }>;
+/** Used only when no model is passed (old callers). */
+const FALLBACK_PROBE_MODEL = 'claude-sonnet-5-5';
 type Credential = { id: string; key: string; label: string; kind: 'api' | 'oauth' };
 const restricted = ['account_on_hold', 'verification_required', 'oauth_org_not_allowed'];
 /** B2: a 429 cools only that key: the provider's retry-after, else 60 s, capped at 5 min. */
@@ -176,7 +179,7 @@ export class KeyPool {
       let timedOut = false;
       const abort = this.probeAbort = new AbortController(); const timer = setTimeout(() => { timedOut = true; abort.abort(); }, 15_000);
       let result: Awaited<ReturnType<KeyProbe>>;
-      try { result = await this.probe(c.key, abort.signal); }
+      try { result = await this.probe(c.key, abort.signal, this.config.model); }
       catch (error) { if (error instanceof ProbeAccountingError) throw error; if (abort.signal.aborted && !timedOut) continue; result = { ok: false, kind: 'network_error' }; }
       finally { clearTimeout(timer); if (this.probeAbort === abort) this.probeAbort = undefined; }
       if (this.stopped || this.record(c.id).status === 'retired' || (abort.signal.aborted && !timedOut) || r.lastAttemptAt !== lastAttempt) continue;
@@ -198,16 +201,18 @@ export class KeyPool {
   }
 }
 
-/** One output token, fixed endpoint, no user content or raw error logging. */
+/** One output token on the configured model, fixed endpoint, no user content or raw error logging. */
 export function messageProbe(ledger?: UsageLedger, fetcher: typeof fetch = fetch): KeyProbe {
-  return async (key, signal) => {
-    const response = await fetcher('https://api.anthropic.com/v1/messages', { method: 'POST', headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'claude-sonnet-5-5', max_tokens: 1, messages: [{ role: 'user', content: 'Reply OK.' }] }), signal, redirect: 'error' });
+  return async (key, signal, model = FALLBACK_PROBE_MODEL) => {
+    const response = await fetcher('https://api.anthropic.com/v1/messages', { method: 'POST', headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'Reply OK.' }] }), signal, redirect: 'error' });
     const body = await response.json().catch(() => ({})) as { id?: string; model?: string; usage?: Record<string, unknown>; error?: { type?: string; message?: string } };
     if (response.ok && body.id && body.model && body.usage) {
       if (ledger) { try { await ledger.recordProbe(body.id, body.model, body.usage); } catch { throw new ProbeAccountingError('Probe usage storage failed.'); } }
       return { ok: true };
     }
     const detail = body.error?.message ?? '', type = body.error?.type;
+    // Finding 13: an unknown/retired model id is a model problem, not a key problem: the key authenticated, so it is OK.
+    if (response.status === 404 && (type === 'not_found_error' || /model/i.test(detail))) return { ok: true };
     const kind: KeyReason = response.status === 401 ? 'authentication_failed'
       : /account.*hold|suspend/i.test(detail) ? 'account_on_hold'
       : /verif/i.test(detail) && response.status === 403 ? 'verification_required'

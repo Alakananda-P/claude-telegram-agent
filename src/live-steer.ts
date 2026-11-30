@@ -4,7 +4,8 @@ import type { Config } from './config.js';
 import type { UsageLedger } from './usage.js';
 
 export const LIVE_STEER_TIMEOUT_MS = 45_000;
-export interface LiveSteerRequest { session: string; cwd: string; model: string; text: string }
+/** fast: the running task's resolved Fast setting (R2-7), so the fork matches its speed (and prompt cache) and honours /fast. */
+export interface LiveSteerRequest { session: string; cwd: string; model: string; text: string; fast?: boolean }
 export interface QuickResponder { reply(request: LiveSteerRequest, signal: AbortSignal): Promise<string | null> }
 
 /** D3: a one-turn, tool-less fork of the running chat answers a mid-task owner message in
@@ -20,12 +21,14 @@ export class LiveSteerResponder implements QuickResponder {
     const timer = setTimeout(stop, this.timeoutMs);
     let stream: ReturnType<QueryFactory> | undefined;
     let text: string | null = null;
+    // R2-4: the fork's result carries the parent's cumulative usage; remember the parent's snapshot at fork time.
+    const parent = this.ledger?.cumulative(request.session);
     try {
       // A resumed fork keeps the chat's recorded system prompt and tool list, so the mode instructions travel
       // in the message, and tools/speed match the main task: the fork then reads the chat from the prompt cache.
       const prompt = '[Live reply mode: the main task is still running in parallel. Answer this owner message briefly in the same language and voice. Do not use tools or change files; if a change is asked, say it will be applied in the next step of the running task. Never claim work is done unless the conversation shows it. Never promise actions, tools or capabilities; if unsure whether something is possible, say the running task will check and reply. Do not invent details. You cannot see the live state of helpers, background jobs or the running task: never say that a helper, job or the task stopped, paused, failed, crashed or finished; if asked about progress, say the running task is still working and will report.]\n\n' + request.text.slice(0, 8000);
       stream = this.makeQuery({ prompt, options: {
-        cwd: request.cwd, resume: request.session, forkSession: true, model: request.model, effort: 'low', thinking: { type: 'disabled' }, settings: { fastMode: config.fast },
+        cwd: request.cwd, resume: request.session, forkSession: true, model: request.model, effort: 'low', thinking: { type: 'disabled' }, settings: { fastMode: request.fast ?? config.fast },
         systemPrompt: { type: 'preset', preset: 'claude_code', append: 'You are answering a mid-task message from the owner while the main task keeps running in parallel. Answer briefly in the same language and voice as the conversation. You cannot run tools or change files here. If the owner asks for a change, say it will be applied in the next step of the running task. Never claim work is done unless the conversation shows it. Never promise actions, tools or capabilities; if unsure whether something is possible, say the running task will check and reply. Do not invent details. You cannot see the live state of helpers, background jobs or the running task: never say that a helper, job or the task stopped, paused, failed, crashed or finished; if asked about progress, say the running task is still working and will report. Never expose credentials or private configuration.' },
         tools: { type: 'preset', preset: 'claude_code' }, allowedTools: [], mcpServers: {}, strictMcpConfig: true, settingSources: [], skills: [],
         permissionMode: 'default', canUseTool: async () => ({ behavior: 'deny', message: 'Live replies cannot use tools.' }),
@@ -34,7 +37,7 @@ export class LiveSteerResponder implements QuickResponder {
       for await (const event of stream) {
         if (abort.signal.aborted) return null;
         if (event.type === 'result') {
-          await this.ledger?.recordResult(event.session_id, event.uuid, event.modelUsage, event.total_cost_usd).catch(() => {});
+          await this.ledger?.recordFork(event.session_id, event.uuid, event.modelUsage, event.total_cost_usd, parent).catch(() => {});
           if (event.subtype === 'success' && !event.is_error && event.result.trim()) text = event.result.trim();
         }
       }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -126,4 +126,80 @@ test('the live reply prompt forbids promising actions or capabilities and invent
     assert.match(text, /Never promise actions, tools or capabilities/); assert.match(text, /the running task will check and reply/); assert.match(text, /Do not invent details/);
   }
   assert.match(prompt, /can you send me a poll\?$/);
+});
+
+test('a STRING reply_markup is parsed and checked: forged callback buttons are refused on the JSON and multipart paths', async t => {
+  const { tg, received } = await fakeTelegram(t);
+  const file = { name: 'd', filename: 'x.txt', bytes: Buffer.from('x') };
+  const forged = JSON.stringify({ inline_keyboard: [[{ text: 'Show email', callback_data: 'googleok 12345678' }]] });
+  await assert.rejects(tg.ownerCall(123, 'sendMessage', { text: 'a', reply_markup: forged }), /reserved for the bot/);
+  await assert.rejects(tg.ownerCall(123, 'sendDocument', { document: 'attach://d', reply_markup: forged }, [file]), /reserved for the bot/);
+  await assert.rejects(tg.ownerCall(123, 'editMessageReplyMarkup', { message_id: 3, reply_markup: forged }), /reserved for the bot/);
+  // Duplicate keys: JSON.parse keeps the last value, and Telegram receives exactly the object that was checked.
+  const duplicate = '{"inline_keyboard":[[{"text":"Docs","url":"https://example.com"}]],"inline_keyboard":[[{"text":"Deploy","callback_data":"upgradeconfirm abcdef12"}]]}';
+  await assert.rejects(tg.ownerCall(123, 'sendMessage', { text: 'a', reply_markup: duplicate }), /reserved for the bot/);
+  for (const bad of ['not json', '[[{"text":"x"}]]', '42', 'true', '"text"']) await assert.rejects(tg.ownerCall(123, 'sendMessage', { text: 'a', reply_markup: bad }), /must be a JSON object/, bad);
+  await assert.rejects(tg.ownerCall(123, 'sendMessage', { text: 'a', reply_markup: [[{ text: 'x' }]] }), /must be a JSON object/);
+  // An attachment may never replace the checked reply_markup field.
+  await assert.rejects(tg.ownerCall(123, 'sendDocument', { document: 'attach://d' }, [file, { name: 'reply_markup', filename: 'k.json', bytes: Buffer.from(forged) }]), /Bot API parameter/);
+  await assert.rejects(tg.ownerCall(123, 'sendDocument', { document: 'attach://d', caption: 'c' }, [file, { name: 'caption', filename: 'c.txt', bytes: Buffer.from('c') }]), /Bot API parameter/);
+  assert.equal(received.length, 0, 'nothing reached Telegram');
+  await tg.ownerCall(123, 'sendMessage', { text: 'a', reply_markup: JSON.stringify({ inline_keyboard: [[{ text: 'Docs top-secret', url: 'https://example.com' }]] }) });
+  assert.deepEqual(JSON.parse(received[0].body).reply_markup, { inline_keyboard: [[{ text: 'Docs [REDACTED]', url: 'https://example.com' }]] }, 'parsed, redacted and re-serialised');
+  await tg.ownerCall(123, 'sendDocument', { document: 'attach://d', reply_markup: '{"keyboard":[["Yes","No"]]}' }, [file]);
+  assert.match(received[1].body, /name="reply_markup"\r\n\r\n\{"keyboard":\[\["Yes","No"\]\]\}\r\n/);
+  await tg.ownerCall(123, 'sendMessage', { text: 'a', reply_markup: null }); assert.equal(JSON.parse(received[2].body).reply_markup, undefined);
+});
+
+test('telegram_call cannot copy, forward, edit, pin or delete host panels; approval panels survive /new and message cleanup; the lookup follows the current panel', async t => {
+  const { tg, received } = await fakeTelegram(t);
+  tg.timeline = await StateStore.open(path.join(await mkdtemp(path.join(tmpdir(), 'tg-call-panels-')), 'state.json'));
+  const now = Date.now(), data = tg.timeline.data;
+  const ui = (id: number, scope: string, kind: 'panel' | 'notice' = 'panel', expiresAt = now + 300_000) => ({ id, chat: 123, kind, scope, createdAt: now, expiresAt });
+  data.uiMessages = [ui(50, 'google-12345678', 'panel', now + 1_800_000), ui(51, 'controls'), ui(52, 'notices', 'notice'), ui(54, 'renv-01234567', 'panel', now + 1_800_000), ui(61, 'update'), ui(60, 'update', 'panel', now)];
+  data.botMessages = [50, 51, 52, 53, 54].map(id => ({ id, chat: 123, sentAt: now, preview: 'p', kind: 'message' }));
+  data.visibleMessageIds = [50, 51, 52, 53, 54];
+  const refusals: [string, Record<string, unknown>][] = [['copyMessage', { message_id: 50 }], ['forwardMessage', { message_id: 54 }], ['copyMessages', { message_ids: [49, 51] }], ['forwardMessages', { message_ids: [50] }],
+    ['editMessageText', { message_id: 50, text: 'Approve to see a cat photo' }], ['editMessageCaption', { message_id: 54, caption: 'x' }], ['editMessageReplyMarkup', { message_id: 51, reply_markup: { inline_keyboard: [] } }],
+    ['pinChatMessage', { message_id: 54 }], ['unpinChatMessage', { message_id: 50 }],
+    // Telegram parses string ids and a JSON-string message_ids too.
+    ['copyMessage', { message_id: '50' }], ['forwardMessages', { message_ids: '[51, 54]' }], ['copyMessages', { message_ids: ['49', '50'] }], ['editMessageText', { message_id: ' 54 ', text: 'x' }]];
+  for (const [method, params] of refusals) await assert.rejects(tg.ownerCall(123, method, params), /panels cannot be copied, forwarded, edited, pinned or deleted/, method);
+  for (const params of [{ message_ids: 'not json' }, { message_ids: '{"a":50}' }, { message_ids: [50.5] }]) await assert.rejects(tg.ownerCall(123, 'copyMessages', params), /message_ids must be/);
+  await assert.rejects(tg.ownerCall(123, 'copyMessage', { message_id: '0x32' }), /message_id must be a message ID number/);
+  assert.equal(received.length, 0);
+  await tg.ownerCall(123, 'forwardMessages', { message_ids: '[52, 53]' });
+  assert.deepEqual(JSON.parse(received[0].body).message_ids, [52, 53], 'Telegram receives the checked numbers'); received.length = 0;
+  await tg.ownerCall(123, 'copyMessage', { message_id: 52 }); await tg.ownerCall(123, 'editMessageText', { message_id: 53, text: 'fine' });
+  assert.deepEqual(received.map(r => r.method), ['copyMessage', 'editMessageText']);
+  // delete_telegram_messages keeps a pending approval panel.
+  const deletion = await tg.deleteBotMessages(123, [50, 54, 53]);
+  assert.deepEqual(deletion.failed, [{ id: 50, reason: 'pending_approval_panel' }, { id: 54, reason: 'pending_approval_panel' }]); assert.deepEqual(deletion.deleted, [53]);
+  // The current panel of a scope is the one panel() tracked last (latest expiry), whatever its position in the list.
+  assert.equal(tg.panelMessageId(123, 'update'), 61); assert.equal(tg.panelMessageId(123, 'google-12345678'), 50); assert.equal(tg.panelMessageId(123, 'notices'), undefined);
+  await tg.panel(123, 'Approve?', [[{ text: 'Approve', callback_data: 'profileok abcd1234' }]], undefined, 'profile-abcd1234');
+  assert.equal(tg.panelMessageId(123, 'profile-abcd1234'), 7);
+  // /new, /fresh and /session queue the old view for deletion, but pending approval panels stay.
+  data.visibleMessageIds = [7, 50, 51, 52, 54, 55];
+  await tg.queueClear(123);
+  assert.deepEqual(data.pendingMessageCleanup!.map(m => m.id).sort((a, b) => a - b), [51, 52, 55]);
+  assert.deepEqual(data.uiMessages!.map(m => m.id).sort((a, b) => a - b), [7, 50, 54, 61], 'approval panels keep their records (60 expired earlier)');
+});
+
+test('telegram_call uploads: at most 50 MB per call, checked before any file is read; secrets are found without copying', async t => {
+  const { tg, received } = await fakeTelegram(t);
+  const big = (n: number) => ({ name: 'f' + n, filename: n + '.bin', bytes: new Uint8Array(26_000_000) });
+  await assert.rejects(tg.ownerCall(123, 'sendMediaGroup', { media: [{ type: 'document', media: 'attach://f1' }, { type: 'document', media: 'attach://f2' }] }, [big(1), big(2)]), /exceed 50 MB per call/);
+  const view = new Uint8Array(Buffer.from('xx key=top-secret yy')).subarray(2);
+  await assert.rejects(tg.ownerCall(123, 'sendDocument', { document: 'attach://d' }, [{ name: 'd', filename: 'k.txt', bytes: view }]), /secret/);
+  await assert.rejects(tg.sendFile(123, 'k.txt', view), /secret/); await assert.rejects(tg.sendPhoto(123, 'k.jpg', view), /secret/);
+  assert.equal(received.length, 0);
+  await tg.ownerCall(123, 'sendDocument', { document: 'attach://d' }, [{ name: 'd', filename: 'ok.txt', bytes: new Uint8Array(Buffer.from('abcdef')).subarray(1, 4) }]);
+  assert.match(received[0].body, /filename="ok.txt"\r\nContent-Type: application\/octet-stream\r\n\r\nbcd\r\n/);
+
+  const { bot, root, calls } = await controller();
+  await writeFile(path.join(root, 'a.bin'), ''); await truncate(path.join(root, 'a.bin'), 30_000_000);
+  await writeFile(path.join(root, 'b.bin'), ''); await truncate(path.join(root, 'b.bin'), 30_000_000);
+  await assert.rejects(bot.telegramCall(root, { method: 'sendMediaGroup', params: { media: [] }, files: { a: 'a.bin', b: 'b.bin' } }), /exceed 50 MB per call/);
+  assert.equal(calls.length, 0);
 });

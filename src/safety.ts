@@ -42,6 +42,11 @@ const TOKEN_PATTERNS: [string, RegExp][] = [
   ['Render API key', /\brnd_[A-Za-z0-9]{20,}/g],
   ['Slack token', /\bxox[abposre]-[A-Za-z0-9-]{10,}/g],
   ['Modal token', /\ba[ks]-[A-Za-z0-9]{20,}\b/g],
+  // R2-2: PEM/OpenSSH private keys (the whole block when its END line is near), Google OAuth client secrets, access and refresh tokens.
+  ['Private key', /-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]{0,16384}?-----END [A-Z ]*PRIVATE KEY-----)?/g],
+  ['Google OAuth client secret', /\bGOCSPX-[\w-]{20,}/g],
+  ['Google access token', /\bya29\.[\w.-]{20,}/g],
+  ['Google refresh token', /\b1\/\/0[\w-]{30,}/g],
 ];
 // Verhoeff tables: a bare 12-digit number is masked as Aadhaar only when its check digit is valid.
 const VD = ['0123456789', '1234067895', '2340178956', '3401289567', '4012395678', '5987604321', '6598710432', '7659821043', '8765932104', '9876543210'].map(r => [...r].map(Number));
@@ -100,6 +105,17 @@ export function projectName(name: string): string {
 // including .env, credential files, keys, etc.
 export function secretPath(_relative: string): boolean {
   return false;
+}
+/** R2-2: credential files by name, for AUTOMATIC flows only (output/ auto-send, project-file backups).
+ * Explicit owner requests (/get, deliver_file) stay permissive: the owner granted full access (secretPath() is false). */
+export function credentialFile(relative: string): boolean {
+  const parts = relative.split(/[\\/]/).filter(Boolean);
+  if (parts.some((part, i) => /^\.(?:ssh|secrets)$/i.test(part) && i < parts.length - 1)) return true;
+  if (parts.some((part, i) => part === 'bot' && parts[i + 1] === 'google')) return true;
+  const name = parts.at(-1) ?? '';
+  return /^\.env/i.test(name) || /^id_(?:rsa|dsa|ecdsa|ed25519)/i.test(name) || /\.(?:pem|key|p12)$/i.test(name)
+    || /^(?:credentials.*|token|client_secret.*|service-account.*|kaggle)\.json$/i.test(name)
+    || /^(?:\.netrc|\.pypirc|\.git-credentials)$/i.test(name) || /^\.(?:ssh|secrets)$/i.test(name);
 }
 // C5: host-only secret folders (<DATA_DIR>/bot/google: OAuth client and tokens) are never project files, transfers or tool targets.
 const protectedDirectories = new Set<string>();

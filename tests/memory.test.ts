@@ -120,3 +120,16 @@ test('E4: prompt memory excerpts skip fillers and rank lines by distinct matched
   assert.deepEqual(await memory.relevant('kya hai h me se aur the and'), []);
   const context = await memory.context('Simnax office rent'); assert.match(context, /HDFC/); assert.ok(!context.includes('"score"'));
 });
+
+test('R2-8: a memory restore merges into the stored text and never rewrites existing notes as [REDACTED]', async () => {
+  const { dir, memory } = await setup();
+  // Legacy notes can hold secret-like text (written before the write check); reads redact it, the file keeps it.
+  const legacy = '- Deploy note: api_key=legacy-value-123 for the staging box\n- Uses Bearer abcdefghijklmnop in curl examples\n';
+  await mkdir(path.join(dir, 'memory', 'topics'), { recursive: true });
+  await writeFile(path.join(dir, 'memory', 'MEMORY.md'), legacy); await writeFile(path.join(dir, 'memory', 'topics', 'office.md'), legacy);
+  assert.match(await memory.read(), /\[REDACTED\]/);
+  await memory.merge([{ topic: 'core', text: '- Restored fact' }, { topic: 'office', text: '- Office restored fact' }, { topic: 'core', text: '- Restored fact' }]);
+  const core = await readFile(path.join(dir, 'memory', 'MEMORY.md'), 'utf8'), office = await readFile(path.join(dir, 'memory', 'topics', 'office.md'), 'utf8');
+  for (const text of [core, office]) { assert.ok(text.startsWith(legacy.trimEnd()), 'existing notes are kept byte for byte'); assert.doesNotMatch(text, /\[REDACTED\]/); }
+  assert.equal(core.split('- Restored fact').length, 2, 'merged once'); assert.match(office, /Office restored fact/);
+});

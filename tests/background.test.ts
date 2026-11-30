@@ -168,3 +168,56 @@ test('B6: failed completion notices back off and give up after 10 tries', async 
     assert.ok(gaps[1] > gaps[0] && gaps[2] > gaps[1]); assert.ok(gaps.every(g => g <= 1_800_000));
   } finally { await jobs.stop(); }
 });
+
+const finishes = (work: Promise<unknown>, ms: number) => Promise.race([work.then(() => true), delay(ms).then(() => false)]);
+
+test('a job whose process exits while a daemonised descendant holds its output pipes still finishes', { skip: process.platform === 'win32' }, async () => {
+  const { jobs, root, start, script } = await setup(); jobs.exitGraceMs = 200;
+  const pidFile = path.join(root, 'daemon.pid');
+  const file = await script('daemon.mjs', `import {spawn} from 'node:child_process';import {writeFileSync} from 'node:fs';const d=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:['ignore','inherit','inherit'],detached:true});writeFileSync(${JSON.stringify(pidFile)},String(d.pid));d.unref();console.log('PARENT_DONE');`);
+  try {
+    const job = await start(file);
+    assert.ok(await finishes(jobs.wait(job.id), 8000), 'the job ends shortly after its main process exits');
+    assert.equal(jobs.list()[0].status, 'completed'); assert.equal(jobs.list()[0].exitCode, 0);
+    assert.match((await jobs.read(job.id)).text, /PARENT_DONE/);
+  } finally {
+    const daemon = Number(await readFile(pidFile, 'utf8').catch(() => '0')); if (daemon) try { process.kill(daemon, 'SIGKILL'); } catch { /* gone */ }
+    await jobs.stop();
+  }
+});
+
+test('cancel() and stop() return in bounded time even when the output pipes never close', { skip: process.platform === 'win32' }, async () => {
+  const { jobs, root, start, script } = await setup(); jobs.exitGraceMs = 60_000; jobs.stopWaitMs = 300;
+  const daemons: string[] = [];
+  const holder = async (name: string) => { const pidFile = path.join(root, name + '.pid'); daemons.push(pidFile); return script(name + '.mjs', `import {spawn} from 'node:child_process';import {writeFileSync} from 'node:fs';const d=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:['ignore','inherit','inherit'],detached:true});writeFileSync(${JSON.stringify(pidFile)},String(d.pid));d.unref();console.log('READY');setInterval(()=>{},1000);`); };
+  try {
+    const job = await start(await holder('one'));
+    for (let n = 0; n < 100 && !(await jobs.read(job.id)).text.includes('READY'); n++) await delay(20);
+    let begun = Date.now(); await jobs.cancel(job.id);
+    assert.ok(Date.now() - begun < 4000, `cancel took ${Date.now() - begun} ms`); assert.equal(jobs.list().find(j => j.id === job.id)!.status, 'cancelled');
+    const other = await start(await holder('two'));
+    for (let n = 0; n < 100 && !(await jobs.read(other.id)).text.includes('READY'); n++) await delay(20);
+    begun = Date.now(); await jobs.stop();
+    assert.ok(Date.now() - begun < 4000, `stop took ${Date.now() - begun} ms`); assert.equal(jobs.list().find(j => j.id === other.id)!.status, 'interrupted');
+  } finally {
+    for (const pidFile of daemons) { const pid = Number(await readFile(pidFile, 'utf8').catch(() => '0')); if (pid) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    await jobs.stop();
+  }
+});
+
+test('log redaction keeps ordinary trailing characters; only long partial secrets are held back while running', async () => {
+  const { jobs, root, config, start, script } = await setup();
+  const go = path.join(root, 'go'), token = config.token;
+  const file = await script('tail.mjs', `import {existsSync} from 'node:fs';process.stdout.write('saved 3 files');process.stderr.write('processed 1');const wait=()=>new Promise(r=>{const t=setInterval(()=>{if(existsSync(${JSON.stringify(go)})){clearInterval(t);r();}},20);});await wait();process.stdout.write(' then ' + ${JSON.stringify(token.slice(0, 11))});await new Promise(r=>setTimeout(r,300));process.stdout.write(${JSON.stringify(token.slice(11))} + ' ok');`);
+  try {
+    const job = await start(file);
+    let text = '';
+    for (let n = 0; n < 100 && !(text = (await jobs.read(job.id)).text).includes('processed 1'); n++) await delay(20);
+    assert.equal(text, 'saved 3 files\n[stderr]\nprocessed 1', 'a single trailing character of a secret is ordinary text');
+    await writeFile(go, '');
+    for (let n = 0; n < 100 && !(text = (await jobs.read(job.id)).text).includes(' then '); n++) await delay(20);
+    if (!text.includes(' ok')) { assert.ok(!text.includes(token.slice(0, 11)), 'a long partial secret is held back while the job runs'); assert.match(text, /then \[REDACTED\]/); }
+    await jobs.wait(job.id); text = (await jobs.read(job.id)).text;
+    assert.equal(text, 'saved 3 files then [REDACTED] ok\n[stderr]\nprocessed 1'); assert.ok(!text.includes(token));
+  } finally { await jobs.stop(); }
+});

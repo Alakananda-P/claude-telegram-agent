@@ -163,11 +163,25 @@ export class GoogleSuite extends GoogleService {
       return `YouTube playlist created (${privacy}): "${title}" ${youtubeUrl('playlist', p.id ?? '')}.`;
     });
   }
+  /** Adding to a private playlist runs directly; a public or unlisted playlist is visible to others, so it waits for Approve. */
   async youtubePlaylistAdd(playlist: string, video: string): Promise<Json> {
     await this.need(MORE_SCOPES.youtube, 'youtube_playlist_add');
     const playlistId = youtubePlaylistId(playlist), videoId = youtubeVideoId(video);
-    const item = await this.json(`${YOUTUBE}/playlistItems?part=snippet`, 'YouTube playlist add', this.post({ snippet: { playlistId, resourceId: { kind: 'youtube#video', videoId } } }));
-    return { added: true, playlistItemId: item.id, playlistId, videoId, title: item.snippet?.title, position: item.snippet?.position, note: 'Undo with youtube_playlist_remove (playlistItemId).' };
+    const list = await this.json(`${YOUTUBE}/playlists?${new URLSearchParams({ part: 'snippet,status', id: playlistId })}`, 'YouTube playlist');
+    const target = (Array.isArray(list.items) ? list.items[0] : undefined) as Json | undefined;
+    if (!target) throw new GoogleError('No YouTube playlist has that ID. Use an ID from youtube_playlists.');
+    const add = async () => this.json(`${YOUTUBE}/playlistItems?part=snippet`, 'YouTube playlist add', this.post({ snippet: { playlistId, resourceId: { kind: 'youtube#video', videoId } } }));
+    const privacy = String(target.status?.privacyStatus ?? 'unknown'), name = clip(target.snippet?.title ?? playlistId, 100);
+    if (privacy === 'private') {
+      const item = await add();
+      return { added: true, playlistItemId: item.id, playlistId, videoId, title: item.snippet?.title, position: item.snippet?.position, privacy, note: 'Undo with youtube_playlist_remove (playlistItemId).' };
+    }
+    const videoTitle = await this.json(`${YOUTUBE}/videos?${new URLSearchParams({ part: 'snippet', id: videoId })}`, 'YouTube video').then(v => (Array.isArray(v.items) ? v.items[0]?.snippet?.title : undefined) as string | undefined).catch(() => undefined);
+    const who = privacy === 'public' ? 'Anyone can see this playlist on your channel.' : privacy === 'unlisted' ? 'Anyone with the playlist link can see it.' : 'Others may be able to see this playlist.';
+    return this.stage('youtube_playlist_add', `add a video to ${privacy} YouTube playlist "${name.slice(0, 60)}"`, `Add this video to your ${privacy} YouTube playlist?`, `Video: ${clip(videoTitle ?? videoId, 200)}\n${youtubeUrl('video', videoId)}\nPlaylist: ${name} (${privacy})\n${youtubeUrl('playlist', playlistId)}\n\n${who}`, async () => {
+      const item = await add();
+      return `Added ${videoTitle ? `"${clip(videoTitle, 100)}"` : videoId} to YouTube playlist "${name}" (${privacy}). Playlist item ${item.id ?? 'unknown'}; undo with youtube_playlist_remove.`;
+    });
   }
   async youtubePlaylistRemove(itemId: string): Promise<Json> {
     await this.need(MORE_SCOPES.youtube, 'youtube_playlist_remove');
@@ -247,16 +261,19 @@ export class GoogleSuite extends GoogleService {
       const base = String(file.baseUrl ?? '');
       if (!mediaHost(base)) { skipped.push({ name, reason: 'Google returned no usable download address' }); done.add(itemId); continue; }
       const budget = Math.min(PICK_ITEM_LIMIT, PICK_CALL_LIMIT - total);
+      // One item at a time: a broken connection or a failed save skips only that item; saved ones are kept and reported.
       let bytes: Buffer;
       try { bytes = await this.readCapped(await this.api(base + (video ? '=dv' : '=d'), {}, 'Photos download', 300_000), budget, 'Photos download'); }
       catch (error) {
-        if (!(error instanceof GoogleError)) throw error;
-        if (/is larger than/.test(error.message) && budget === PICK_ITEM_LIMIT) { skipped.push({ name, reason: `larger than ${megabytes(PICK_ITEM_LIMIT)}` }); done.add(itemId); }
-        else if (/is larger than/.test(error.message)) remaining++;
-        else { skipped.push({ name, reason: error.message.slice(0, 200) }); retry++; }
+        const message = error instanceof GoogleError ? error.message : 'Photos download: download interrupted; retry.';
+        if (/is larger than/.test(message) && budget === PICK_ITEM_LIMIT) { skipped.push({ name, reason: `larger than ${megabytes(PICK_ITEM_LIMIT)}` }); done.add(itemId); }
+        else if (/is larger than/.test(message)) remaining++;
+        else { skipped.push({ name, reason: message.slice(0, 200) }); retry++; }
         continue;
       }
-      const where = await saveProjectTmp(root, folder, name, bytes);
+      let where: string;
+      try { where = await saveProjectTmp(root, folder, name, bytes); }
+      catch (error) { skipped.push({ name, reason: `could not be saved in tmp/ (${error instanceof Error ? error.message.slice(0, 120) : 'storage error'}); retry` }); retry++; continue; }
       saved.push({ path: where, name, type: video ? 'VIDEO' : 'PHOTO', mimeType: mime || undefined, size: bytes.length, createTime: item.createTime });
       done.add(itemId); total += bytes.length;
     }

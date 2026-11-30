@@ -146,3 +146,18 @@ test('secretPath allows key files and secret folders when full access is enabled
   assert.ok(credentialContent(Buffer.from('KEY=' + 'AKIA' + 'ABCD2345EFGH6789'))); assert.ok(credentialContent(Buffer.from('x configured-key y'), ['configured-key']));
   assert.ok(!credentialContent(Buffer.from('Total 1234.50, invoice 234567890123')));
 });
+
+test('R2-2: PEM/OpenSSH private keys, Google client secrets, access and refresh tokens are detected, masked and redacted', async () => {
+  const { detectTokens, maskTokens, credentialContent } = await import('../src/safety.js');
+  const pem = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----';
+  const rsa = '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----', pkcs8 = '-----BEGIN PRIVATE KEY-----\nMIIEvQ';
+  const secret = 'GOCSPX-' + 'Ab1_'.repeat(6), access = 'ya29.' + 'a0Ab-c.'.repeat(5), refresh = '1//0' + 'gLx-'.repeat(9);
+  assert.deepEqual(detectTokens([pem, secret, access, refresh].join('\n')), ['Private key', 'Google OAuth client secret', 'Google access token', 'Google refresh token']);
+  for (const text of [rsa, pkcs8]) assert.deepEqual(detectTokens(text), ['Private key']);
+  const redacted = redact(`key:\n${pem}\nsecret ${secret} access ${access} refresh ${refresh}`);
+  for (const value of ['b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ', secret, access, refresh]) assert.ok(!redacted.includes(value), 'value is redacted');
+  assert.match(maskTokens(pem), /^\[hidden Private key\]$/);
+  for (const text of [pem, secret, access, refresh]) assert.equal(credentialContent(Buffer.from('prefix ' + text + ' suffix')), true);
+  // Ordinary text and public keys stay untouched.
+  for (const text of ['-----BEGIN PUBLIC KEY-----\nMIIB', 'ya29 is a word', '1//02 comment', 'GOCSPX-short']) assert.deepEqual(detectTokens(text), []);
+});

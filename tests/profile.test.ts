@@ -50,9 +50,10 @@ test('set_bot_profile applies only after the owner taps Approve', async () => {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-agent-profile-'));
   const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'test-only', DATA_DIR: dataDir });
   const store = await StateStore.open(path.join(dataDir, 'bot', 'state.json'));
-  const replies: string[] = [], panels: { text: string; buttons: Buttons }[] = [], applied: ProfileChange[] = [];
+  const replies: string[] = [], panels: { text: string; buttons: Buttons }[] = [], applied: ProfileChange[] = [], panelIds = new Map<string, number>();
   const sender = { async send(_c: number, text: string) { replies.push(text); }, async temporary() { return 1; }, async edit() {}, async remove() {}, async typing() {},
-    async panel(_c: number, text: string, buttons: Buttons) { panels.push({ text, buttons }); }, async sendFile() {}, async download() { return Buffer.from(''); },
+    async panel(_c: number, text: string, buttons: Buttons, _e?: number, scope?: string) { panels.push({ text, buttons }); panelIds.set(scope ?? 'controls', 5); },
+    panelMessageId(_c: number, scope: string) { return panelIds.get(scope); }, async sendFile() {}, async download() { return Buffer.from(''); },
     async botProfile() { return { id: 1, name: 'A', description: '', shortDescription: '', photoCount: 0 }; }, async applyProfile(change: ProfileChange) { applied.push(change); return ['name']; } };
   const bot = new Controller(config, store, sender, { async run() { return { text: '', session: 's', cumulativeCost: 0 }; } });
   const root = path.join(dataDir, 'proj'); await mkdir(root); await writeFile(path.join(root, 'me.jpg'), 'jpeg');

@@ -40,9 +40,10 @@ function mockFetch(t: test.TestContext, routes: Route[]) {
   return calls;
 }
 function fakeHost() {
-  const panels: { text: string; buttons: Buttons; scope: string; ttlMs: number }[] = [], says: string[] = [], dismissed: string[] = [];
-  const host: GoogleHost = { async panel(text, buttons, scope, ttlMs) { panels.push({ text, buttons, scope, ttlMs }); }, async dismiss(scope) { dismissed.push(scope); }, async say(text) { says.push(text); } };
-  return { host, panels, says, dismissed };
+  const panels: { text: string; buttons: Buttons; scope: string; ttlMs: number }[] = [], says: string[] = [], dismissed: string[] = [], documents: { name: string; text: string }[] = [];
+  const host: GoogleHost = { async panel(text, buttons, scope, ttlMs) { panels.push({ text, buttons, scope, ttlMs }); }, async dismiss(scope) { dismissed.push(scope); }, async say(text) { says.push(text); },
+    async sendFile(name, bytes) { documents.push({ name, text: Buffer.from(bytes).toString('utf8') }); } };
+  return { host, panels, says, dismissed, documents };
 }
 const tokenRoute = (overrides: Record<string, unknown> = {}): Route => [/oauth2\.googleapis\.com\/token$/, () => json({ access_token: ACCESS, expires_in: 3599, refresh_token: REFRESH, scope: GRANTED, token_type: 'Bearer', ...overrides })];
 const userinfoRoute: Route = [/openidconnect\.googleapis\.com\/v1\/userinfo$/, () => json({ email: 'owner@example.com', email_verified: true })];
@@ -53,14 +54,15 @@ async function connected(t: test.TestContext, extra: Route[] = []) {
   await writeFile(path.join(root, 'uploads', 'a1-client_secret_987654.json'), clientJson());
   const routes: Route[] = [...extra, tokenRoute(), userinfoRoute];
   const calls = mockFetch(t, routes);
-  const { host, panels, says, dismissed } = fakeHost();
+  const { host, panels, says, dismissed, documents } = fakeHost();
   const service = new GoogleSuite(dataDir, host, ['configured-secret-value']);
+  service.sentLookupDelaysMs = [0];
   await service.setup(root, 'uploads/a1-client_secret_987654.json');
   await service.connect();
   const url = new URL((panels.at(-1)!.buttons[0][0] as unknown as { url: string }).url);
   await service.finish(`http://localhost/?state=${url.searchParams.get('state')}&code=4%2F0AbCdEfGhIjKlMnOp&scope=${encodeURIComponent(GRANTED)}`);
   calls.length = 0;
-  return { dataDir, root, service, calls, routes, panels, says, dismissed };
+  return { dataDir, root, service, calls, routes, panels, says, dismissed, documents };
 }
 
 test('authorization URL uses PKCE S256, offline consent, all scopes and a loopback redirect', () => {
@@ -175,7 +177,7 @@ test('gmail_send is staged with a full summary, sent only after Approve, and thr
   assert.match(panel.text, /^Send this email from your Gmail\?\n\nGoogle account: owner@example\.com\nTo: /);
   assert.match(panel.text, /To: Asha Rao <asha@example\.com>, bob@example\.com/); assert.match(panel.text, /Cc: cc@example\.com/); assert.match(panel.text, /Bcc: hidden@example\.com/);
   assert.match(panel.text, /Subject: Re: Quarterly numbers/); assert.match(panel.text, /report\.pdf \(2 KB\)/); assert.match(panel.text, /Hello Asha/);
-  assert.ok(panel.text.includes('x'.repeat(580)) && !panel.text.includes('x'.repeat(620)), 'body preview is capped near 600 characters');
+  assert.ok(panel.text.includes('Hello Asha,\n' + 'x'.repeat(900)), 'a body under ~3000 characters is shown in full'); assert.match(panel.text, /Body \(912 characters\):/);
   assert.deepEqual(panel.buttons[0].map(b => b.callback_data), ['googleok ' + staged.id, 'googleno ' + staged.id]);
   assert.equal(panel.scope, 'google-' + staged.id); assert.equal(panel.ttlMs, 30 * 60_000);
   assert.equal((await service.status()).approvals.pending.length, 1);
@@ -215,9 +217,10 @@ test('Controller: only the owner tap on googleok runs a staged send', async t =>
   const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-google-ctl-'));
   const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'test-only', DATA_DIR: dataDir });
   const store = await StateStore.open(path.join(dataDir, 'bot', 'state.json'));
-  const panels: { text: string; buttons: Buttons; scope?: string; ttl?: number }[] = [], replies: string[] = [];
+  const panels: { text: string; buttons: Buttons; scope?: string; ttl?: number; id: number }[] = [], replies: string[] = [];
   const sender = { async send(_c: number, text: string) { replies.push(text); }, async temporary() { return 1; }, async edit() {}, async remove() {}, async typing() {},
-    async panel(_c: number, text: string, buttons: Buttons, _e?: number, scope?: string, ttl?: number) { panels.push({ text, buttons, scope, ttl }); }, async sendFile() {}, async download() { return Buffer.from(''); } };
+    async panel(_c: number, text: string, buttons: Buttons, _e?: number, scope?: string, ttl?: number) { panels.push({ text, buttons, scope, ttl, id: 100 + panels.length }); },
+    panelMessageId(_c: number, scope: string) { return panels.findLast(p => p.scope === scope)?.id; }, async sendFile() {}, async download() { return Buffer.from(''); } };
   const bot = new Controller(config, store, sender, { async run() { return { text: '', session: 's', cumulativeCost: 0 }; } });
   const root = path.join(dataDir, 'proj'); await mkdir(root); await writeFile(path.join(root, 'client.json'), clientJson());
   const calls = mockFetch(t, [tokenRoute(), userinfoRoute, [/messages\/send/, () => json({ id: 'm1' })]]);
@@ -228,10 +231,13 @@ test('Controller: only the owner tap on googleok runs a staged send', async t =>
   await google.service.finish(`http://localhost/?state=${state}&code=4%2Fabcdefghijkl`);
   const staged = await google.service.gmailSend(root, { to: 'a@example.com', subject: 'Hello', body: 'Body' });
   assert.equal(panels.at(-1)!.scope, 'google-' + staged.id); assert.equal(panels.at(-1)!.ttl, 30 * 60_000);
-  const callback = (from: number, data: string) => bot.callback({ id: 'cb', from: { id: from }, message: { from: { id: from }, chat: { id: 123, type: 'private' }, text: '', message_id: 9 }, data });
-  await callback(999, 'googleok ' + staged.id);
+  const callback = (from: number, data: string, messageId = panels.at(-1)!.id) => bot.callback({ id: 'cb', from: { id: from }, message: { from: { id: from }, chat: { id: 123, type: 'private' }, text: '', message_id: messageId }, data });
+  await callback(999, 'googleok ' + staged.id); await bot.idle();
   assert.equal(calls.filter(c => /messages\/send/.test(c.url)).length, 0, 'non-owner taps are ignored');
-  await callback(123, 'googleok ' + staged.id);
+  await callback(123, 'googleok ' + staged.id, 9); await bot.idle();
+  assert.equal(calls.filter(c => /messages\/send/.test(c.url)).length, 0, 'a button on any other message never approves');
+  assert.match(replies.at(-1)!, /not on the current approval message/);
+  await callback(123, 'googleok ' + staged.id); await bot.idle();
   assert.equal(calls.filter(c => /messages\/send/.test(c.url)).length, 1); assert.match(replies.at(-1)!, /Email sent to a@example\.com/);
   const disabled = new Controller({ ...config, googleTools: false }, store, sender, { async run() { return { text: '', session: 's', cumulativeCost: 0 }; } });
   assert.equal(disabled.googleContext(root), undefined);
@@ -444,4 +450,144 @@ test('a corrupt saved token never blocks google_disconnect, the documented recov
   assert.equal((await service.disconnect(true)).disconnected, true);
   await assert.rejects(access(path.join(dir, 'token.json'))); await assert.rejects(access(path.join(dir, 'client.json')));
   assert.equal((await service.status()).configured, false);
+});
+
+test('gmail_send approval: ~3000 body characters with the total, the full email as a document, attachment sizes, first 10 recipients, panel under 3900', async t => {
+  const { service, root, calls, panels, documents } = await connected(t, [[/messages\/send/, () => json({ id: 'sent-long' })]]);
+  await writeFile(path.join(root, 'a.pdf'), Buffer.alloc(2_500_000, 1)); await writeFile(path.join(root, 'b.txt'), 'tiny');
+  const to = Array.from({ length: 15 }, (_, i) => `person${i}@example.com`);
+  const body = 'Start of the letter. ' + 'lorem ipsum '.repeat(1200) + 'THE-VERY-END';
+  const staged = await service.gmailSend(root, { to, subject: 'Long one', body, attachments: ['a.pdf', 'b.txt'] });
+  const panel = panels.at(-1)!;
+  assert.ok(panel.text.length <= 3900, `panel is ${panel.text.length} characters`);
+  assert.match(panel.text, /To: person0@example\.com, [^\n]*person9@example\.com and 5 more\n/); assert.ok(!panel.text.includes('person10@'));
+  assert.match(panel.text, new RegExp(`Body \\(first 3,000 of ${body.length.toLocaleString('en-US')} characters; the full email is in the document above\\):`));
+  assert.ok(panel.text.includes(body.slice(0, 3000)) && !panel.text.includes('THE-VERY-END'));
+  assert.match(panel.text, /Attachments \(2, 2\.5 MB total\): a\.pdf \(2\.5 MB\), b\.txt \(1 KB\)/);
+  assert.equal(documents.length, 1); assert.equal(documents[0].name, 'email-to-approve.txt');
+  assert.ok(documents[0].text.includes(body) && documents[0].text.includes('person14@example.com'), 'the document has the whole body and every recipient');
+  await service.decide(staged.id, true);
+  assert.equal(calls.filter(c => /messages\/send/.test(c.url)).length, 1);
+  // A short email needs no document.
+  await service.gmailSend(root, { to: 'a@example.com', subject: 'Short', body: 'Hi' });
+  assert.equal(documents.length, 1); assert.match(panels.at(-1)!.text, /Body \(2 characters\):\nHi/);
+  const invite = await service.calendarCreate({ summary: 'All hands', start: '2026-12-01T10:00', end: '2026-12-01T11:00', attendees: Array.from({ length: 14 }, (_, i) => `guest${i}@example.com`) });
+  assert.equal(invite.approvalRequested, true); assert.match(panels.at(-1)!.text, /Guests \(14\): guest0@example\.com, [^\n]*guest9@example\.com and 4 more\n/);
+});
+
+test('gmail_send: a Message-ID is set; after a lost answer Sent is checked, and an unconfirmed send says it may have been sent', async t => {
+  let sendFails = true, inSent = false; const searches: string[] = [];
+  const { service, root, calls, says } = await connected(t, [
+    [/upload\/gmail\/v1\/users\/me\/messages\/send/, () => sendFails ? Promise.reject(new TypeError('fetch failed')) : json({ id: 'sent-ok' })],
+    [/gmail\/v1\/users\/me\/messages\?/, call => { searches.push(new URL(call.url).searchParams.get('q')!); return json(inSent ? { messages: [{ id: 'found-in-sent' }] } : { resultSizeEstimate: 0 }); }],
+  ]);
+  const first = await service.gmailSend(root, { to: 'a@example.com', subject: 'Invoice', body: 'Attached.' });
+  await service.decide(first.id, true);
+  const raw = calls.find(c => /messages\/send/.test(c.url))!.body;
+  const messageId = /\r\nMessage-ID: <([0-9a-f]{32}@example\.com)>\r\n/.exec(raw)?.[1];
+  assert.ok(messageId, 'the MIME carries our own Message-ID');
+  assert.deepEqual(searches, ['rfc822msgid:' + messageId]);
+  assert.match(says.at(-1)!, /may have been sent/); assert.match(says.at(-1)!, /Check Gmail Sent before asking to send it again/); assert.doesNotMatch(says.at(-1)!, /try again/i);
+  assert.equal((await service.status()).approvals.recent[0].status, 'uncertain');
+  inSent = true;
+  const second = await service.gmailSend(root, { to: 'a@example.com', subject: 'Invoice 2', body: 'Attached.' });
+  await service.decide(second.id, true);
+  assert.match(says.at(-1)!, /Email sent to a@example\.com: "Invoice 2" \(confirmed in Gmail Sent after a connection problem; Gmail message found-in-sent\)/);
+  assert.equal((await service.status()).approvals.recent[0].status, 'done');
+  sendFails = false;
+  const third = await service.gmailSend(root, { to: 'a@example.com', subject: 'Invoice 3', body: 'x' });
+  await service.decide(third.id, true); assert.match(says.at(-1)!, /Gmail message sent-ok/); assert.equal(searches.length, 2, 'a normal send needs no Sent lookup');
+});
+
+test('pending approvals: expired ones are dropped by a timer, and a staged send does not keep its attachment buffers', async t => {
+  const { service, root, dismissed } = await connected(t, [[/messages\/send/, () => json({ id: 'm' })]]);
+  // The gmail closure keeps only the MIME bytes: the attachment Buffer read for compose() is collectable while the approval waits.
+  const v8 = await import('node:v8'), vm = await import('node:vm');
+  v8.setFlagsFromString('--expose_gc'); const gc = vm.runInNewContext('gc') as () => void;
+  await writeFile(path.join(root, 'big.bin'), Buffer.alloc(3_000_000, 3));
+  const internals = service as unknown as { projectAttachments: (...args: unknown[]) => Promise<{ bytes: Buffer }[]> };
+  const original = internals.projectAttachments.bind(service); let ref: WeakRef<Buffer> | undefined;
+  internals.projectAttachments = async (...args) => { const out = await original(...args); if (out[0]) ref = new WeakRef(out[0].bytes); return out; };
+  const kept = await service.gmailSend(root, { to: 'a@example.com', subject: 'With file', body: 'see file', attachments: ['big.bin'] });
+  for (let i = 0; i < 10 && ref!.deref(); i++) { await new Promise(r => setImmediate(r)); gc(); }
+  assert.ok(ref!.deref() === undefined, 'attachment bytes are released while the approval waits');
+  await service.withdraw(kept.id);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const staged = await service.gmailSend(root, { to: 'a@example.com', subject: 'Later', body: 'text' });
+  const start = Date.now(); service.now = () => start + 31 * 60_000;
+  t.mock.timers.tick(30 * 60_000 + 1000);
+  await new Promise(r => setImmediate(r));
+  assert.ok(dismissed.includes('google-' + staged.id), 'the expired panel is removed without another Google call');
+  const internalsMap = service as unknown as { approvals: Map<string, unknown> };
+  assert.equal(internalsMap.approvals.size, 0);
+  t.mock.timers.reset();
+  assert.equal((await service.status()).approvals.recent[0].status, 'expired');
+});
+
+test('a token refresh still running when google_disconnect starts can never restore the deleted sign-in', async t => {
+  let hold = false, release!: () => void, entered!: () => void; const gate = new Promise<void>(r => { release = r; }), refreshing = new Promise<void>(r => { entered = r; });
+  const { service, dataDir } = await connected(t, [
+    [/oauth2\.googleapis\.com\/token$/, async call => {
+      if (!/grant_type=refresh_token/.test(call.body)) return json({ access_token: ACCESS, expires_in: 3599, refresh_token: REFRESH, scope: GRANTED });
+      if (hold) { entered(); await gate; }
+      return json({ access_token: 'ya29.refreshed-during-disconnect-0002', expires_in: 3599, scope: GRANTED });
+    }],
+    [/oauth2\.googleapis\.com\/revoke$/, () => new Response('', { status: 200 })],
+    [/gmail\/v1\/users\/me\/messages\?/, () => json({ messages: [] })],
+  ]);
+  hold = true; const now = Date.now(); service.now = () => now + 3600_000;
+  const search = service.gmailSearch('', 5).catch(error => error);
+  await refreshing;
+  const disconnecting = service.disconnect();
+  await new Promise(r => setTimeout(r, 30)); release();
+  await disconnecting; await search;
+  await assert.rejects(access(path.join(dataDir, 'bot', 'google', 'token.json')), 'token.json stays deleted');
+  const status = await service.status(); assert.equal(status.connected, false);
+  await assert.rejects(service.gmailSearch('', 5), /not connected/);
+});
+
+test('interrupted downloads give a clear retry message and never save a partial or empty file', async t => {
+  const broken = () => new Response(new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode('{"size": 5, "data": "aGVs')); c.error(new TypeError('terminated')); } }));
+  const { service, root } = await connected(t, [
+    [/drive\/v3\/files\/f1\?alt=media/, () => new Response(new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array([1, 2, 3])); c.error(new TypeError('terminated')); } }))],
+    [/drive\/v3\/files\/f1\?/, () => json({ id: 'f1', name: 'report.pdf', mimeType: 'application/pdf', size: '10' })],
+    [/attachments\/cut$/, broken],
+    [/attachments\/short$/, () => json({ size: 9, data: Buffer.from('hello').toString('base64url') })],
+  ]);
+  await assert.rejects(service.driveDownload(root, 'f1'), /Drive download: download interrupted; retry/);
+  await assert.rejects(service.gmailAttachment(root, 'm1', 'cut', 'a.txt'), /Gmail attachment: download interrupted; retry/);
+  await assert.rejects(service.gmailAttachment(root, 'm1', 'short', 'b.txt'), /download interrupted; retry/);
+  await assert.rejects(access(path.join(root, 'tmp', 'drive', 'report.pdf'))); await assert.rejects(access(path.join(root, 'tmp', 'gmail', 'a.txt'))); await assert.rejects(access(path.join(root, 'tmp', 'gmail', 'b.txt')));
+});
+
+test('Controller: a Google approval runs off the polling loop and only from its tracked panel', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-google-bg-'));
+  const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'test-only', DATA_DIR: dataDir });
+  const store = await StateStore.open(path.join(dataDir, 'bot', 'state.json'));
+  const panels: { scope?: string; id: number; text: string }[] = [], replies: string[] = [];
+  const sender = { async send(_c: number, text: string) { replies.push(text); }, async temporary() { return 1; }, async edit() {}, async remove() {}, async typing() {},
+    async panel(_c: number, text: string, _b: Buttons, editId?: number, scope = 'controls') { panels.push({ scope, id: editId ?? 300 + panels.length, text }); replies.push(text); },
+    panelMessageId(_c: number, scope: string) { return panels.findLast(p => p.scope === scope)?.id; }, async sendFile() {}, async download() { return Buffer.from(''); } };
+  const bot = new Controller(config, store, sender, { async run() { return { text: '', session: 's', cumulativeCost: 0 }; } });
+  const root = path.join(dataDir, 'proj'); await mkdir(root); await writeFile(path.join(root, 'client.json'), clientJson());
+  let release!: () => void; const gate = new Promise<void>(r => { release = r; });
+  const calls = mockFetch(t, [tokenRoute(), userinfoRoute, [/messages\/send/, async () => { await gate; return json({ id: 'slow-send' }); }]]);
+  const google = bot.googleContext(root)!;
+  await google.service.setup(root, 'client.json'); await google.service.connect();
+  const pending = (google.service as unknown as { pendingAuth: { state: string } }).pendingAuth.state;
+  await google.service.finish(`http://localhost/?state=${pending}&code=4%2Fabcdefghijkl`);
+  const staged = await google.service.gmailSend(root, { to: 'a@example.com', subject: 'Big', body: 'Body' });
+  const panelId = sender.panelMessageId(123, 'google-' + staged.id)!;
+  const tap = (data: string, messageId: number) => bot.callback({ id: 'cb', from: { id: 123 }, message: { from: { id: 123 }, chat: { id: 123, type: 'private' }, text: '', message_id: messageId }, data });
+  await tap('googleok ' + staged.id, panelId + 1);
+  await bot.idle(); assert.equal(calls.filter(c => /messages\/send/.test(c.url)).length, 0, 'a tap on another message never approves');
+  assert.match(replies.at(-1)!, /not on the current approval message/);
+  await tap('googleok ' + staged.id, panelId);
+  for (let i = 0; i < 200 && !calls.some(c => /messages\/send/.test(c.url)); i++) await new Promise(r => setTimeout(r, 5));
+  assert.equal(calls.filter(c => /messages\/send/.test(c.url)).length, 1, 'the tap returned while Gmail is still sending');
+  await bot.handle({ from: { id: 123 }, chat: { id: 123, type: 'private' }, text: '/status' });
+  assert.match(replies.at(-1)!, /State: idle/, 'other owner commands are handled meanwhile');
+  release(); await bot.idle();
+  assert.match(replies.at(-1)!, /Email sent to a@example\.com/);
 });

@@ -18,7 +18,7 @@ const messageContext = z.object({ beforeMessageId: z.number().int().positive().o
 const outage = z.object({ startedAt: isoDate, failures: z.number().int().positive(), reason: z.string().max(64) });
 const steerSchema = z.object({ messageContext, id: identifier, text: z.string().min(1).max(30000), displayText: z.string().max(30000), status: z.enum(['preparing', 'sent', 'answered', 'failed']), voiceInput: z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/).optional(), attachedFiles: z.array(z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/)).optional(), archived: z.boolean().optional() });
 const apiRetrySchema = z.object({ kind: z.string().regex(/^[a-z_]{1,64}$/), attempts: z.number().int().positive(), savedAt: isoDate, usedTools: z.boolean().optional() });
-const taskSchema = z.object({ apiRetry: apiRetrySchema.optional(), autoRetry: z.boolean().optional(), deadlineAt: isoDate.optional(), handoffFrom: identifier.optional(), planMode: z.boolean().optional(), failureKind: z.enum(['safety_refusal', 'timeout', 'owner_cancelled', 'shutdown', 'worker_restart', 'api_failure', 'sdk_error', 'storage_failure', 'transcription_failed']).optional(), messageContext, id: identifier, project: projectId, chatKey: identifier, kind: z.enum(['agent', 'reminder', 'backup']), status: z.enum(['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']), prompt: z.string().min(1).max(30000), createdAt: isoDate, settings: z.custom(validSettings).optional(), steers: z.array(steerSchema).optional(), voiceInput: z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/).optional(), attachedFiles: z.array(z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/)).optional() });
+const taskSchema = z.object({ apiRetry: apiRetrySchema.optional(), retriedAs: identifier.optional(), autoRetry: z.boolean().optional(), deadlineAt: isoDate.optional(), handoffFrom: identifier.optional(), planMode: z.boolean().optional(), failureKind: z.enum(['safety_refusal', 'timeout', 'owner_cancelled', 'shutdown', 'worker_restart', 'api_failure', 'sdk_error', 'storage_failure', 'transcription_failed']).optional(), messageContext, id: identifier, project: projectId, chatKey: identifier, kind: z.enum(['agent', 'reminder', 'backup']), status: z.enum(['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']), prompt: z.string().min(1).max(30000), createdAt: isoDate, settings: z.custom(validSettings).optional(), steers: z.array(steerSchema).optional(), voiceInput: z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/).optional(), attachedFiles: z.array(z.string().regex(/^uploads\/[a-zA-Z0-9._-]+$/)).optional() });
 const automationState = z.object({
   projects: z.array(projectRecordSchema).refine(records => new Set(records.map(p => p.id)).size === records.length).optional(),
   backgroundJobs: z.array(backgroundJobSchema).optional(),
@@ -78,6 +78,9 @@ export interface State {
   memoryEnabled?: boolean;
   conversations?: Conversation[];
   visibleMessageIds?: number[];
+  /** Finding 8: (message id, time) checkpoints of the owner chat; ids at or below a checkpoint older than 48 h can no
+   * longer be deleted by the bot, so they leave visibleMessageIds/undeletableMessageIds (new optional field). */
+  messageIdMarks?: { id: number; at: number }[];
   uiMessages?: { id: number; chat: number; kind: 'panel' | 'notice'; scope: string; createdAt: number; expiresAt: number; retryAt?: number; attempts?: number }[];
   chatUiResetDone?: boolean;
   upgradeCheck?: { attempted: boolean; passed: boolean; actualSpeed?: string; checkId?: string };
@@ -104,6 +107,59 @@ function quarantineInvalidTasks(data: State): { kind: 'task' | 'steer'; taskId?:
   }
   (data as { tasks?: unknown[] }).tasks = tasks.filter(task => taskSchema.safeParse(task).success || (removed.push({ kind: 'task', record: task }), false));
   return removed;
+}
+
+/** Finding 8: limits for old finished records kept in state.json. */
+export const STATE_LIMITS = { tasks: 400, batches: 400, uploads: 400, maxAgeMs: 30 * 24 * 60 * 60_000, messageAgeMs: 48 * 60 * 60_000, markEveryMs: 60 * 60_000 };
+
+/** Finding 8: remembers that message `id` (owner chat) existed at time `at`; at most one checkpoint per hour. */
+export function noteMessageId(data: State, id: number, at = Date.now()): void {
+  if (!Number.isSafeInteger(id) || id <= 0 || !Number.isFinite(at)) return;
+  const marks = data.messageIdMarks ??= [];
+  const last = marks.at(-1);
+  if (last && (id <= last.id || at - last.at < STATE_LIMITS.markEveryMs)) return;
+  marks.push({ id, at });
+}
+
+/** Finding 8: drops old finished records. Never touches queued or running tasks (including tasks saved for an
+ * automatic API re-run), the active task, collecting batches or their uploads. Returns true when anything changed. */
+export function pruneState(data: State, now = Date.now()): boolean {
+  const old = (iso: string | undefined) => !!iso && now - Date.parse(iso) > STATE_LIMITS.maxAgeMs;
+  let changed = false;
+  if (data.tasks?.length) {
+    // Queued tasks include those saved for an automatic API re-run; they are never pruned.
+    const finished = data.tasks.filter(t => !['queued', 'running'].includes(t.status) && t.id !== data.active?.id);
+    const keep = new Set(finished.slice(-STATE_LIMITS.tasks).filter(t => !old(t.finishedAt ?? t.createdAt))), done = new Set(finished);
+    const tasks = data.tasks.filter(t => !done.has(t) || keep.has(t));
+    if (tasks.length !== data.tasks.length) { data.tasks = tasks; changed = true; }
+  }
+  if (data.batches?.length) {
+    const done = data.batches.filter(b => b.status !== 'collecting');
+    const keep = new Set(done.slice(-STATE_LIMITS.batches).filter(b => !old(b.updatedAt)));
+    const batches = data.batches.filter(b => b.status === 'collecting' || keep.has(b));
+    if (batches.length !== data.batches.length) { data.batches = batches; changed = true; }
+  }
+  if (data.uploads?.length) {
+    const needed = new Set((data.batches ?? []).filter(b => b.status === 'collecting').flatMap(b => b.uploadIds));
+    const other = data.uploads.filter(u => !needed.has(u.id));
+    const keep = new Set(other.slice(-STATE_LIMITS.uploads).filter(u => !old(u.receivedAt)));
+    const uploads = data.uploads.filter(u => needed.has(u.id) || keep.has(u));
+    if (uploads.length !== data.uploads.length) { data.uploads = uploads; changed = true; }
+  }
+  // Message ids grow with time in the owner chat: everything up to the newest checkpoint older than 48 h is past
+  // Telegram's deletion window, so the bot can no longer remove it.
+  const marks = data.messageIdMarks ?? [];
+  const expired = marks.filter(m => now - m.at >= STATE_LIMITS.messageAgeMs).at(-1);
+  if (expired) {
+    for (const key of ['visibleMessageIds', 'undeletableMessageIds'] as const) {
+      const ids = data[key]; if (!ids?.length) continue;
+      const kept = ids.filter(id => id > expired.id);
+      if (kept.length !== ids.length) { data[key] = kept; changed = true; }
+    }
+    const recent = marks.filter(m => m.at > expired.at);
+    if (recent.length + 1 !== marks.length) { data.messageIdMarks = [expired, ...recent]; changed = true; }
+  }
+  return changed;
 }
 
 /** M6: writing state.json failed. Only this kind of error pauses new tasks. */
@@ -187,6 +243,7 @@ export class StateStore {
       data.lastJob = { ...data.active, status: 'interrupted', endReason: 'worker_restart', finishedAt: new Date().toISOString() };
       data.active = null;
     }
+    pruneState(data);
     const store = new StateStore(file, data);
     store.interruptedAtStart = interrupted;
     store.quarantinedAtStart = quarantinedAtStart;
@@ -194,14 +251,28 @@ export class StateStore {
     return store;
   }
 
+  /** Finding 8: drops old finished records (see pruneState); the caller saves when it returns true. */
+  prune(now = Date.now()): boolean { return pruneState(this.data, now); }
+
+  /** The last snapshot handed to the writer, its write and when it was queued (finding 8). */
+  private last?: { snapshot: string; task: Promise<void>; at: number; telegramAt?: string };
+  /** A change of only the polling heartbeat (health.telegramAt) is written at most this often. */
+  heartbeatWriteMs = 60_000;
+  /** Writes state.json compactly (no indentation; old pretty-printed files still load). Finding 8: an unchanged state is
+   * not written again, and a change of only the polling heartbeat waits until heartbeatWriteMs passed since the last write. */
   save(): Promise<void> {
-    const snapshot = JSON.stringify(this.data, null, 2);
+    const snapshot = JSON.stringify(this.data);
+    const last = this.last, telegramAt = this.data.health?.telegramAt;
+    if (last && snapshot === last.snapshot) return last.task;
+    if (last && telegramAt && last.telegramAt && telegramAt !== last.telegramAt && Date.now() - last.at < this.heartbeatWriteMs && snapshot.length === last.snapshot.length
+      && snapshot.replace(`"telegramAt":${JSON.stringify(telegramAt)}`, `"telegramAt":${JSON.stringify(last.telegramAt)}`) === last.snapshot) return last.task;
     const task = this.saving.then(async () => {
       await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
       const tmp = this.file + '.tmp';
       await writeFile(tmp, snapshot, { mode: 0o600 });
       await rename(tmp, this.file);
-    }).catch(error => { throw new StateSaveError(error); });
+    }).catch(error => { if (this.last?.task === task) this.last = undefined; throw new StateSaveError(error); });
+    this.last = { snapshot, task, at: Date.now(), telegramAt };
     this.saving = task.catch(() => {});
     return task;
   }

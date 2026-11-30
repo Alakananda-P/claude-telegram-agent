@@ -25,9 +25,10 @@ export class SessionCatalog {
   private assertProjectAvailable(record: Conversation) {
     if (!projectVisible(this.store.data, record.project)) throw new ProjectError('This chat belongs to a project in Trash or permanently deleted. Restore the project before reading or editing its chats.');
   }
-  /** Follow only persisted, same-project links. Old SDK transcripts remain versions. */
-  resolve(id: string, project?: string): string {
-    const records = new Map((this.store.data.conversations ?? []).map(s => [s.id, s]));
+  private recordMap(): Map<string, Conversation> { return new Map((this.store.data.conversations ?? []).map(s => [s.id, s])); }
+  /** Follow only persisted, same-project links. Old SDK transcripts remain versions.
+   * records: a prebuilt id map (finding 9: groups() builds it once instead of once per conversation). */
+  resolve(id: string, project?: string, records: Map<string, Conversation> = this.recordMap()): string {
     const chain: string[] = [];
     if (project && records.has(id) && records.get(id)!.project !== project) return id;
     project ??= records.get(id)?.project;
@@ -44,11 +45,16 @@ export class SessionCatalog {
   }
   private groups() {
     const groups = new Map<string, Conversation[]>();
+    const records = this.recordMap();
     for (const record of this.store.data.conversations ?? []) {
-      const id = this.resolve(record.id);
+      const id = this.resolve(record.id, undefined, records);
       const versions = groups.get(id) ?? []; versions.push(record); groups.set(id, versions);
     }
-    return [...groups].map(([id, versions]) => ({ record: this.find(id), versions, trashed: versions.some(s => !!s.trashedAt) }));
+    return [...groups].map(([id, versions]) => {
+      const record = records.get(id);
+      if (!record) throw new SessionAccessError('Saved session not found. Use list_sessions for its exact ID.');
+      return { record, versions, trashed: versions.some(s => !!s.trashedAt) };
+    });
   }
   records() { return this.groups().filter(g => !g.trashed && projectVisible(this.store.data, g.record.project)).map(g => g.record).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)); }
   async bind(from: string, to: string, project: string): Promise<void> {
@@ -163,6 +169,8 @@ export class SessionCatalog {
     return related;
   }
   async purgeExpired(now = new Date()): Promise<number> {
+    // Finding 9: runs every 5 s; without a due deadline there is nothing to group or purge.
+    if (!(this.store.data.conversations ?? []).some(s => s.purgeAt && Date.parse(s.purgeAt) <= +now)) return 0;
     const expired = this.trashList(true).filter(s => s.purgeAt && Date.parse(s.purgeAt) <= +now && !((this.purgeRetryAt.get(s.id) ?? 0) > +now));
     let purged = 0;
     for (const s of expired) {

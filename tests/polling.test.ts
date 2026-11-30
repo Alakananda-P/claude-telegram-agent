@@ -71,7 +71,7 @@ test('polling dispatches callbacks only after durably recording the update offse
   });
 });
 
-test('M1: a handler that throws does not stop polling; only 401/403/409 from a handler end it', async () => {
+test('M1: a handler that throws does not stop polling; only 401/403 from a handler end it', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'tg-agent-poll-throw-'));
   const store = await StateStore.open(path.join(dir, 'state.json'));
   const abort = new AbortController(); let calls = 0; const seen: string[] = [];
@@ -83,7 +83,45 @@ test('M1: a handler that throws does not stop polling; only 401/403/409 from a h
   assert.deepEqual(seen, ['boom', 'callback', 'next']); assert.equal(store.data.offset, 4);
   const stop = new AbortController();
   const fatal = { async call<T>(): Promise<T> { return [{ update_id: 4, message: { chat: { id: 123, type: 'private' }, text: 'x' } }] as T; } };
-  await assert.rejects(poll(fatal, store, async () => { throw new TelegramError(409); }, stop.signal), (e: unknown) => e instanceof TelegramError && e.code === 409);
+  await assert.rejects(poll(fatal, store, async () => { throw new TelegramError(403); }, stop.signal), (e: unknown) => e instanceof TelegramError && e.code === 403);
+});
+
+test('R2-1: a 409 from getUpdates (another poller) backs off 30 s, 60 s … with one owner alert instead of exiting; 401 stays fatal', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'tg-conflict-')); const store = await StateStore.open(path.join(root, 'state.json'));
+  let now = Date.parse('2026-11-30T00:00:00Z'), attempts = 0, alerts = 0, handled = 0; const waits: number[] = []; const abort = new AbortController();
+  const warnings: string[] = []; const original = console.warn; console.warn = (m: string) => { warnings.push(m); };
+  try {
+    const client = { async call<T>(): Promise<T> {
+      attempts++;
+      if (attempts <= 6) throw new TelegramError(409);
+      if (attempts === 7) return [{ update_id: 1, message: { text: 'after the other poller stopped' } }] as T;
+      if (attempts <= 9) throw new TelegramError(409); // a new streak soon after: no second alert
+      return [{ update_id: 2, message: { text: 'again' } }] as T;
+    } };
+    await poll(client, store, async () => { if (++handled === 2) abort.abort(); }, abort.signal, undefined, undefined,
+      { now: () => now, wait: async ms => { waits.push(ms); now += ms; }, onConflict: async () => { alerts++; } });
+  } finally { console.warn = original; }
+  assert.deepEqual(waits, [30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 30_000, 60_000]);
+  assert.equal(alerts, 1); assert.equal(handled, 2); assert.equal(store.data.offset, 3);
+  assert.ok(warnings.some(w => /another process is polling this bot/.test(w)));
+  // A failing alert never stops polling.
+  const quiet = await StateStore.open(path.join(root, 'quiet.json')); const stop = new AbortController(); let tries = 0;
+  await poll({ async call<T>(): Promise<T> { if (++tries === 1) throw new TelegramError(409); stop.abort(); return [] as T; } }, quiet, async () => {}, stop.signal, undefined, undefined,
+    { wait: async () => {}, onConflict: async () => { throw new Error('send failed'); } });
+  assert.equal(tries, 2);
+  // 401 (revoked token) is still fatal.
+  await assert.rejects(poll({ async call<T>(): Promise<T> { throw new TelegramError(401); } }, quiet, async () => {}, new AbortController().signal, undefined, undefined, { wait: async () => {} }), (e: unknown) => e instanceof TelegramError && e.code === 401);
+});
+
+test('R2-1: a 409 raised while handling one update is logged and polling continues', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tg-agent-poll-409-')); const store = await StateStore.open(path.join(dir, 'state.json'));
+  const abort = new AbortController(); let calls = 0; const seen: string[] = [];
+  const original = console.warn; console.warn = () => {};
+  try {
+    const client = { async call<T>(): Promise<T> { if (++calls > 1) abort.abort(); return (calls === 1 ? [{ update_id: 1, message: { text: 'a' } }, { update_id: 2, message: { text: 'b' } }] : []) as T; } };
+    await poll(client, store, async m => { seen.push(m.text!); if (m.text === 'a') throw new TelegramError(409); }, abort.signal);
+  } finally { console.warn = original; }
+  assert.deepEqual(seen, ['a', 'b']); assert.equal(store.data.offset, 3);
 });
 
 test('B6: polling honours retry_after on 429 and keeps going when saves fail', async () => {

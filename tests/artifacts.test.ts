@@ -44,10 +44,10 @@ test('changed output files that are not sent automatically are counted, without 
   await writeFile(path.join(root, 'output', 'chart.png'), 'png');
   await writeFile(path.join(root, 'output', 'aadhaar_scan.png'), 'private');
   const report = await changedArtifactReport(root, before);
-  assert.deepEqual(report, { files: ['output/chart.png'], skippedPrivate: 1, tooLarge: [] });
+  assert.deepEqual(report, { files: ['output/chart.png'], skippedPrivate: 1, tooLarge: [], skippedCredentials: [] });
   assert.deepEqual(await changedArtifacts(root, before), ['output/chart.png']);
   const again = await changedArtifactReport(root, await artifactSnapshot(root));
-  assert.deepEqual(again, { files: [], skippedPrivate: 0, tooLarge: [] }, 'unchanged files are not reported again');
+  assert.deepEqual(again, { files: [], skippedPrivate: 0, tooLarge: [], skippedCredentials: [] }, 'unchanged files are not reported again');
 });
 
 test('N-b: videos and audio written to a new output/ folder during the task are sent automatically', async () => {
@@ -57,4 +57,26 @@ test('N-b: videos and audio written to a new output/ folder during the task are 
   const before = await artifactSnapshot(root);
   await mkdir(path.join(root, 'output')); for (const name of ['dinner.mp4', 'clip.mov', 'voice.mp3', 'song.m4a', 'loop.gif', 'reel.webm']) await writeFile(path.join(root, 'output', name), 'x');
   assert.deepEqual((await changedArtifactReport(root, before)).files.sort(), ['output/clip.mov', 'output/dinner.mp4', 'output/loop.gif', 'output/reel.webm', 'output/song.m4a', 'output/voice.mp3']);
+});
+
+test('R2-2: credential files in output/ are never sent automatically and are named; explicit access stays available', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'tg-cred-artifacts-')); await mkdir(path.join(root, 'output'));
+  const before = await artifactSnapshot(root);
+  const files = ['report.csv', 'token.json', 'credentials-prod.json', 'client_secret_123.json', 'service-account-x.json', 'kaggle.json', '.ssh/id_note.txt', '.secrets/api.txt', 'bot/google/client.json', '.env', 'server.pem', 'id_rsa'];
+  for (const f of files) { await mkdir(path.dirname(path.join(root, 'output', f)), { recursive: true }); await writeFile(path.join(root, 'output', f), 'x'); }
+  const report = await changedArtifactReport(root, before);
+  assert.deepEqual(report.files, ['output/report.csv']);
+  // A folder named like .secrets is already skipped as a private document (never walked); everything else is named.
+  assert.deepEqual(report.skippedCredentials.sort(), ['output/.ssh/id_note.txt', 'output/bot/google/client.json', 'output/client_secret_123.json', 'output/credentials-prod.json', 'output/kaggle.json', 'output/service-account-x.json', 'output/token.json']);
+  // The owner's explicit requests (/get, deliver_file) are not filtered by name.
+  assert.equal(await safeFile(root, 'output/token.json'), path.join(root, 'output/token.json'));
+  assert.deepEqual((await changedArtifactReport(root, await artifactSnapshot(root))).skippedCredentials, [], 'unchanged credential files are not named again');
+});
+
+test('R2-2: credentialFile matches the narrow credential list only', async () => {
+  const { credentialFile } = await import('../src/safety.js');
+  for (const yes of ['.env', '.env.local', 'app/.envrc', '.ssh/config', 'a/.ssh/known_hosts', 'id_rsa', 'id_rsa.pub', 'id_ed25519', 'cert.pem', 'tls.key', 'store.p12', 'credentials.json', 'credentials-dev.json', 'token.json', 'client_secret_1.apps.json', 'service-account.json', 'kaggle.json', '.netrc', '.pypirc', '.git-credentials', '.secrets/x.txt', 'bot/google/token.json'])
+    assert.equal(credentialFile(yes), true, yes);
+  for (const no of ['report.csv', 'tokens.csv', 'notes/token.txt', 'keyboard.png', 'monkey.json', 'google/notes.md', 'bot/readme.md', 'environment.yml', 'secrets.md'])
+    assert.equal(credentialFile(no), false, no);
 });

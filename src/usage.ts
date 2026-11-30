@@ -1,4 +1,5 @@
-import { open, mkdir, readFile, readdir, truncate } from 'node:fs/promises';
+import { open, mkdir, readdir, truncate, rename, unlink, copyFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
@@ -13,7 +14,27 @@ export interface Counts {
 type Models = Record<string, Counts>;
 type Entry = { kind: 'result'; id: string; session: string; at: string; models: Models; cost: number }
   | { kind: 'step'; id: string; requestId: string; session: string; at: string; model: string; counts: Counts; complete: boolean; priced: boolean };
-interface Session { models: Models; cost: number; pending: Map<string, Extract<Entry, { kind: 'step' }>> }
+interface Session { models: Models; cost: number; pending: Map<string, Extract<Entry, { kind: 'step' }>>; at?: string }
+function validEntry(entry: Entry): boolean {
+  return !!entry && typeof entry === 'object' && ['result', 'step'].includes(entry.kind) && typeof entry.id === 'string' && typeof entry.session === 'string'
+    && Number.isFinite(Date.parse(entry.at)) && !(entry.kind === 'result' && (!entry.models || typeof entry.models !== 'object' || !Number.isFinite(entry.cost)))
+    && !(entry.kind === 'step' && (!entry.counts || typeof entry.counts !== 'object' || typeof entry.model !== 'string' || typeof entry.requestId !== 'string'));
+}
+/** R2-4: a forked session (live steer) reports the parent's cumulative usage plus its own. The fork's own part is
+ * its cumulative minus the parent's snapshot at fork time, clamped at 0. If the fork's totals are below that
+ * snapshot, it did not inherit them, and its numbers are already its own. */
+export function forkOwnUsage(models: Record<string, unknown>, cost: number, parent?: { models: Models; cost: number }): { models: Models; cost: number } {
+  const own = cleanModels(models), total = n(cost);
+  if (!parent || !Object.keys(parent.models).length) return { models: own, cost: total };
+  const inherited = total >= parent.cost && Object.entries(parent.models).every(([model, base]) => own[model] && fields.every(k => own[model][k] >= base[k]));
+  if (!inherited) return { models: own, cost: total };
+  const result: Models = Object.create(null);
+  for (const [model, counts] of Object.entries(own)) {
+    const base = parent.models[model];
+    result[model] = Object.fromEntries(fields.map(k => [k, Math.max(0, counts[k] - (base?.[k] ?? 0))])) as unknown as Counts;
+  }
+  return { models: result, cost: Math.max(0, total - parent.cost) };
+}
 const n = (x: unknown): number => typeof x === 'number' && Number.isFinite(x) && x >= 0 ? x : 0;
 const empty = (): Counts => ({ inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0, webSearchRequests: 0 });
 const fields = Object.keys(empty()) as (keyof Counts)[];
@@ -42,26 +63,55 @@ export class UsageLedger {
   static async open(file: string): Promise<UsageLedger> {
     const ledger = new UsageLedger(file);
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-    let bytes: Buffer;
-    try { bytes = await readFile(file); }
-    catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return ledger; throw new Error('Cannot load usage ledger.'); }
-    // Only a torn final line is recoverable. Never silently discard interior records.
-    let end = bytes.length;
-    if (end && bytes[end - 1] !== 10) {
-      end = bytes.lastIndexOf(10) + 1;
-      await truncate(file, end);
-      ledger.historyIncomplete = true;
-    }
+    // R2-5: stream the journal line by line (no whole-file buffer). A torn final line is truncated;
+    // a malformed interior line is skipped with a warning instead of refusing to start.
+    let consumed = 0, lines = 0, skipped = 0, carry: Buffer = Buffer.alloc(0);
+    const take = (line: Buffer) => {
+      lines++;
+      const text = line.toString('utf8').replace(/\r$/, '');
+      if (!text.trim()) return;
+      let entry: Entry;
+      try { entry = JSON.parse(text) as Entry; } catch { skipped++; return; }
+      if (!validEntry(entry)) { skipped++; return; }
+      ledger.apply(entry);
+    };
     try {
-      for (const line of bytes.subarray(0, end).toString('utf8').split('\n').filter(Boolean)) {
-        const entry = JSON.parse(line) as Entry;
-        if (!['result', 'step'].includes(entry.kind) || typeof entry.id !== 'string' || typeof entry.session !== 'string'
-          || !Number.isFinite(Date.parse(entry.at)) || (entry.kind === 'result' && (!entry.models || !Number.isFinite(entry.cost)))
-          || (entry.kind === 'step' && (!entry.counts || typeof entry.model !== 'string'))) throw new Error('Invalid entry');
-        ledger.apply(entry);
+      for await (const chunk of createReadStream(file)) {
+        let data = carry.length ? Buffer.concat([carry, chunk as Buffer]) : chunk as Buffer, newline: number;
+        while ((newline = data.indexOf(10)) >= 0) { take(data.subarray(0, newline)); consumed += newline + 1; data = data.subarray(newline + 1); }
+        carry = Buffer.from(data);
       }
-    } catch { throw new Error('Cannot load usage ledger; restore or repair it before starting.'); }
+    } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return ledger; throw new Error('Cannot load usage ledger.'); }
+    if (carry.length) { await truncate(file, consumed); ledger.historyIncomplete = true; }
+    if (skipped) {
+      ledger.historyIncomplete = true;
+      console.warn(`Usage ledger: skipped ${skipped} unreadable record(s); totals may be a lower estimate. A copy of the original journal is kept as ${path.basename(file)}.damaged.`);
+      await copyFile(file, file + '.damaged').catch(() => console.warn('Usage ledger: the damaged journal copy could not be saved.'));
+    }
+    // R2-5: compact once per start: one snapshot per session plus the steps no result covers yet.
+    if (lines > ledger.compactEntries().length) await ledger.compact().catch(() => console.warn('Usage ledger could not be compacted; the existing journal is kept.'));
     return ledger;
+  }
+
+  /** The entries that rebuild exactly the current totals: a result snapshot per session, then its uncovered steps. */
+  private compactEntries(): Entry[] {
+    const entries: Entry[] = [];
+    for (const [session, s] of this.sessions) {
+      const models = cleanModels(s.models);
+      const id = 'compact-' + createHash('sha256').update(session + '\n' + JSON.stringify(models) + '\n' + s.cost).digest('hex').slice(0, 32);
+      entries.push({ kind: 'result', id, session, at: s.at ?? new Date(0).toISOString(), models, cost: s.cost });
+      entries.push(...s.pending.values());
+    }
+    return entries;
+  }
+  private async compact(): Promise<void> {
+    const temporary = this.file + '.' + randomUUID() + '.tmp';
+    try {
+      const handle = await open(temporary, 'wx', 0o600);
+      try { await handle.writeFile(this.compactEntries().map(e => JSON.stringify(e) + '\n').join('')); await handle.sync(); }
+      finally { await handle.close(); }
+      await rename(temporary, this.file);
+    } finally { await unlink(temporary).catch(() => {}); }
   }
 
   private apply(e: Entry): void {
@@ -85,6 +135,7 @@ export class UsageLedger {
         session.models[model] = Object.fromEntries(fields.map(k => [k, Math.max(previous[k], value[k])])) as unknown as Counts;
       }
       session.cost = Math.max(session.cost, e.cost);
+      session.at = e.at;
       session.pending.clear();
     }
   }
@@ -93,8 +144,12 @@ export class UsageLedger {
     const task = this.saving.then(async () => {
       if (this.seen.has(`${e.kind}:${e.id}`)) return;
       const handle = await open(this.file, 'a', 0o600);
-      try { await handle.writeFile(JSON.stringify(e) + '\n'); await handle.sync(); }
-      finally { await handle.close(); }
+      try {
+        const size = (await handle.stat()).size;
+        // R2-5: a failed write (ENOSPC) must not leave a torn line that a later append turns into an interior record.
+        try { await handle.writeFile(JSON.stringify(e) + '\n'); await handle.sync(); }
+        catch (error) { await handle.truncate(size).catch(() => {}); throw error; }
+      } finally { await handle.close(); }
       this.apply(e);
     });
     this.saving = task.catch(() => {});
@@ -103,6 +158,17 @@ export class UsageLedger {
 
   async recordResult(session: string, id: string, models: Record<string, unknown>, cost: number, at = new Date().toISOString()): Promise<void> {
     await this.append({ kind: 'result', session, id, at, models: cleanModels(models), cost: n(cost) });
+  }
+
+  /** R2-4: a session's recorded cumulative snapshot (results only), e.g. the parent of a live-steer fork at fork time. */
+  cumulative(session: string): { models: Models; cost: number } | undefined {
+    const s = this.sessions.get(session);
+    return s ? { models: cleanModels(s.models), cost: s.cost } : undefined;
+  }
+  /** R2-4: records only the fork's own usage, never the parent's inherited baseline again. */
+  async recordFork(session: string, id: string, models: Record<string, unknown>, cost: number, parent?: { models: Models; cost: number }): Promise<void> {
+    const own = forkOwnUsage(models, cost, parent);
+    await this.recordResult(session, id, own.models, own.cost);
   }
 
   /** Serialized direct API checks have final usage but no SDK cumulative result. */

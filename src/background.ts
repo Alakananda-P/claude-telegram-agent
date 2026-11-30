@@ -20,10 +20,18 @@ export const backgroundJobSchema = z.object({
 export type BackgroundJob = z.infer<typeof backgroundJobSchema>;
 export interface BackgroundInput { name: string; project: string; chatKey: string; root: string; script: string; runtime: BackgroundJob['runtime']; args?: string[]; timeoutMs?: number }
 export class BackgroundError extends Error {}
-type LiveJob = { child: ChildProcess; stdoutRaw: string; stderrRaw: string; out: StringDecoder; err: StringDecoder; done: Promise<void>; resolve: () => void; reason?: BackgroundJob['status']; finishing?: boolean; timeout?: ReturnType<typeof setTimeout>; killTimer?: ReturnType<typeof setTimeout>; flushTimer?: ReturnType<typeof setTimeout>; writing: Promise<void>; lastOutputAt?: number };
+type LiveJob = { child: ChildProcess; stdoutRaw: string; stderrRaw: string; out: StringDecoder; err: StringDecoder; done: Promise<void>; resolve: () => void; reason?: BackgroundJob['status']; finishing?: boolean; timeout?: ReturnType<typeof setTimeout>; killTimer?: ReturnType<typeof setTimeout>; flushTimer?: ReturnType<typeof setTimeout>; exitTimer?: ReturnType<typeof setTimeout>; writing: Promise<void>; lastOutputAt?: number; end: (code?: number) => void };
 const terminal = (job: BackgroundJob) => !['starting', 'running'].includes(job.status);
 const OUTPUT_LIMIT = 262_144;
 const MAX_NOTIFY_ATTEMPTS = 10;
+/** A partial secret at the end of live output is held back only from this length on (shorter prefixes are ordinary text). */
+const PARTIAL_SECRET_MIN = 8;
+/** Resolves after ms (or with the promise, whichever is first); the timer never keeps the process alive. */
+async function within(promise: Promise<unknown> | undefined, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), ms); timer.unref?.(); });
+  try { return await Promise.race([Promise.resolve(promise).then(() => true, () => true), expired]); } finally { clearTimeout(timer); }
+}
 
 /** Processes belong to the bot worker, never to an individual SDK query. */
 export class BackgroundJobs {
@@ -34,17 +42,22 @@ export class BackgroundJobs {
   private notifying?: Promise<void>;
   private secrets: string[];
   private dir: string;
+  /** After the main process exits, its output pipes get this long to close; a daemonised descendant may keep them open forever. */
+  exitGraceMs = 5000;
+  /** cancel() and stop() never wait longer than this for a process to end; the job is then recorded as ended anyway. */
+  stopWaitMs = 10_000;
   constructor(private config: Config, private store: StateStore, private notify: (job: BackgroundJob) => Promise<void>) {
     store.data.backgroundJobs ??= []; this.secrets = configSecrets(config); this.dir = path.join(path.dirname(store.file), 'background');
   }
   private job(id: string): BackgroundJob { const job = this.store.data.backgroundJobs!.find(j => j.id === id); if (!job) throw new BackgroundError('Background job not found.'); return job; }
   list(offset = 0, limit = 20): BackgroundJob[] { return this.store.data.backgroundJobs!.toReversed().slice(Math.max(0, offset), Math.max(0, offset) + Math.min(50, Math.max(1, limit))).map(j => ({ ...j, args: [...j.args] })); }
   private logFile(id: string) { if (!/^[a-f0-9]{16}$/.test(id)) throw new BackgroundError('Invalid background job ID.'); return path.join(this.dir, id + '.log'); }
-  private safeOutput(raw: string): string {
+  private safeOutput(raw: string, final = false): string {
     let safe = redact(raw, this.secrets);
-    // Redact an unfinished credential at a stream boundary too. Raw buffers stay
-    // only in memory; only this redacted representation is written to disk.
-    for (const secret of this.secrets.filter(Boolean)) for (let n = Math.min(secret.length - 1, safe.length); n > 0; n--) {
+    // While the process runs, hold back an unfinished credential at a stream boundary (its rest may still arrive).
+    // Raw buffers stay only in memory; only this redacted representation is written to disk. The final log redacts
+    // complete secrets only, so ordinary output ending in a secret's first characters is kept intact.
+    if (!final) for (const secret of this.secrets.filter(Boolean)) for (let n = Math.min(secret.length - 1, safe.length); n >= PARTIAL_SECRET_MIN; n--) {
       if (safe.endsWith(secret.slice(0, n))) { safe = safe.slice(0, -n) + '[REDACTED]'; break; }
     }
     return safe;
@@ -53,8 +66,8 @@ export class BackgroundJobs {
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
     if ((await lstat(this.dir)).isSymbolicLink()) throw new BackgroundError('Background log storage is unavailable.');
   }
-  private flush(job: BackgroundJob, live: LiveJob) {
-    const text = this.safeOutput(live.stdoutRaw) + (live.stderrRaw ? '\n[stderr]\n' + this.safeOutput(live.stderrRaw) : '') + (job.truncated ? '\n[Further output omitted: 256 KiB log limit.]' : '');
+  private flush(job: BackgroundJob, live: LiveJob, final = false) {
+    const text = this.safeOutput(live.stdoutRaw, final) + (live.stderrRaw ? '\n[stderr]\n' + this.safeOutput(live.stderrRaw, final) : '') + (job.truncated ? '\n[Further output omitted: 256 KiB log limit.]' : '');
     const file = this.logFile(job.id);
     live.writing = live.writing.then(async () => {
       await this.logDirectory();
@@ -111,13 +124,16 @@ export class BackgroundJobs {
     if (this.closing) { job.status = 'interrupted'; job.finishedAt = new Date().toISOString(); await this.store.save(); throw new BackgroundError('The worker is stopping; no process was started.'); }
     const child = spawn(executable, [...prefix, script, ...job.args], { cwd: expected, env: this.environment(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
     let resolve!: () => void;
-    const live: LiveJob = { child, stdoutRaw: '', stderrRaw: '', out: new StringDecoder('utf8'), err: new StringDecoder('utf8'), done: new Promise<void>(r => { resolve = r; }), resolve: () => resolve(), writing: Promise.resolve() };
-    this.live.set(job.id, live); job.status = 'running'; job.startedAt = new Date().toISOString();
     const finish = (code?: number) => void this.finish(job, live, code).catch(() => { this.storageFailed = true; this.live.delete(job.id); console.error('Background completion storage failed; new background jobs disabled.'); live.resolve(); });
+    const live: LiveJob = { child, stdoutRaw: '', stderrRaw: '', out: new StringDecoder('utf8'), err: new StringDecoder('utf8'), done: new Promise<void>(r => { resolve = r; }), resolve: () => resolve(), writing: Promise.resolve(), end: finish };
+    this.live.set(job.id, live); job.status = 'running'; job.startedAt = new Date().toISOString();
     child.stdout!.on('data', bytes => this.append(job, live, live.out.write(bytes)));
     child.stderr!.on('data', bytes => this.append(job, live, live.err.write(bytes), 'stderrRaw'));
     child.once('error', () => { this.append(job, live, 'The project process could not start.'); finish(); });
     child.once('close', code => finish(code ?? undefined));
+    // 'close' waits for every holder of the output pipes. A descendant that daemonised keeps them open,
+    // so after the main process exits its pipes get a short grace period and are then closed from this side.
+    child.once('exit', code => { if (!live.finishing) live.exitTimer = setTimeout(() => this.release(live, code ?? undefined), this.exitGraceMs); });
     live.timeout = setTimeout(() => { live.reason = 'timed_out'; this.terminate(live); }, job.timeoutMs); live.timeout.unref();
     try { await this.store.save(); } catch { this.storageFailed = true; live.reason = 'interrupted'; this.terminate(live); throw new BackgroundError('Background state could not be saved; the process was stopped.'); }
     return { ...job, args: [...job.args] };
@@ -127,12 +143,18 @@ export class BackgroundJobs {
     const kill = (signal: NodeJS.Signals) => { try { if (process.platform !== 'win32' && live.child.pid) process.kill(-live.child.pid, signal); else live.child.kill(signal); } catch { /* Already exited. Only this worker's live process handles are used. */ } };
     kill('SIGTERM'); if (!live.killTimer) { live.killTimer = setTimeout(() => kill('SIGKILL'), 2000); live.killTimer.unref(); }
   }
+  /** Ends a job whose process is gone (or will not stop) without waiting for its output pipes any longer. */
+  private release(live: LiveJob, code?: number) {
+    if (live.finishing) return;
+    live.child.stdout?.destroy(); live.child.stderr?.destroy();
+    live.end(code);
+  }
   private async finish(job: BackgroundJob, live: LiveJob, code?: number) {
     if (live.finishing) return; live.finishing = true;
-    clearTimeout(live.timeout); clearTimeout(live.killTimer); clearTimeout(live.flushTimer);
+    clearTimeout(live.timeout); clearTimeout(live.killTimer); clearTimeout(live.flushTimer); clearTimeout(live.exitTimer);
     this.append(job, live, live.out.end()); this.append(job, live, live.err.end(), 'stderrRaw');
     job.status = live.reason ?? (code === 0 ? 'completed' : 'failed'); job.finishedAt = new Date().toISOString(); if (code !== undefined) job.exitCode = code;
-    await this.flush(job, live); await this.store.save();
+    await this.flush(job, live, true); await this.store.save();
     this.live.delete(job.id); live.resolve();
     if (!this.closing) await this.tick();
   }
@@ -149,7 +171,15 @@ export class BackgroundJobs {
     const start = tail ? Math.max(0, text.length - size) : Math.max(0, Math.floor(offset)), end = start + size;
     return { job: { ...job, args: [...job.args] }, text: text.slice(start, end), nextOffset: end < text.length ? end : undefined, totalCharacters: text.length };
   }
-  async cancel(id: string) { const job = this.job(id), live = this.live.get(id); if (live && !live.finishing) { live.reason ??= 'cancelled'; this.terminate(live); await live.done; } return { ...job, args: [...job.args] }; }
+  async cancel(id: string) {
+    const job = this.job(id), live = this.live.get(id);
+    if (live && !live.finishing) {
+      live.reason ??= 'cancelled'; this.terminate(live);
+      // A process that ignores SIGKILL (uninterruptible I/O) or a descendant holding the pipes cannot block the caller.
+      if (!await within(live.done, this.stopWaitMs)) { this.release(live); await within(live.done, 2000); }
+    }
+    return { ...job, args: [...job.args] };
+  }
   tick(now = Date.now()): Promise<void> {
     if (this.notifying) return this.notifying;
     this.notifying = this.notifyDue(now).finally(() => { this.notifying = undefined; }); return this.notifying;
@@ -173,6 +203,11 @@ export class BackgroundJobs {
     this.closing = true;
     await Promise.allSettled([...this.starting]);
     for (const live of this.live.values()) { live.reason ??= 'interrupted'; this.terminate(live); }
-    await Promise.all([...this.live.values()].map(live => live.done)); await this.notifying;
+    const running = [...this.live.values()];
+    if (!await within(Promise.all(running.map(live => live.done)), this.stopWaitMs)) {
+      for (const live of running) this.release(live);
+      await within(Promise.all(running.map(live => live.done)), 2000);
+    }
+    await within(this.notifying, this.stopWaitMs);
   }
 }

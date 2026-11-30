@@ -115,3 +115,35 @@ test('W48-08: live replies are told they cannot see helper, job or task state an
     assert.match(text, /never say that a helper, job or the task stopped, paused, failed, crashed or finished/);
   }
 });
+
+test('R2-7: the live fork follows the running task\'s resolved Fast setting (/fast off is honoured)', async () => {
+  const seen: { fast?: boolean }[] = [];
+  const fixture = await setup({ async reply(request) { seen.push(request); return 'ok'; } });
+  await fixture.bot.handle(message('/fast off'));
+  await fixture.bot.handle(message('Read bills')); await fixture.started;
+  try { await fixture.bot.handle(message('Use CSV instead')); await until(() => seen.length === 1); }
+  finally { fixture.release(); await fixture.bot.idle(); }
+  assert.equal(seen[0].fast, false);
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-live-fast-')); const config = loadConfig(env(dataDir));
+  let options!: Options;
+  await new LiveSteerResponder(config, undefined, factory([result], o => { options = o; })).reply({ session: 's', cwd: dataDir, model: 'm', text: 'hi', fast: false }, new AbortController().signal);
+  assert.deepEqual(options.settings, { fastMode: false });
+  await new LiveSteerResponder(config, undefined, factory([result], o => { options = o; })).reply({ session: 's', cwd: dataDir, model: 'm', text: 'hi', fast: true }, new AbortController().signal);
+  assert.deepEqual(options.settings, { fastMode: true });
+  await new LiveSteerResponder(loadConfig(env(dataDir, { CLAUDE_FAST_MODE: 'false' })), undefined, factory([result], o => { options = o; })).reply({ session: 's', cwd: dataDir, model: 'm', text: 'hi' }, new AbortController().signal);
+  assert.deepEqual(options.settings, { fastMode: false }, 'without a task setting the configured default applies');
+});
+
+test('R2-4: a live fork\'s result is recorded without the parent cumulative it inherited (no /cost double count)', async () => {
+  const { UsageLedger } = await import('../src/usage.js');
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-live-usage-')); const config = loadConfig(env(dataDir));
+  const ledger = await UsageLedger.open(path.join(dataDir, 'usage.jsonl'));
+  const counts = (cost: number, input: number, output: number) => ({ inputTokens: input, outputTokens: output, cacheReadInputTokens: 5000, cacheCreationInputTokens: 0, costUSD: cost, webSearchRequests: 0 });
+  await ledger.recordResult('main-session', 'parent-result', { 'claude-opus-5-5': counts(2, 1000, 100) }, 2);
+  const fork = { ...result, session_id: 'fork-9', uuid: 'fork-result', total_cost_usd: 2.01, modelUsage: { 'claude-opus-5-5': counts(2.01, 1010, 130) } };
+  assert.equal(await new LiveSteerResponder(config, ledger, factory([fork])).reply({ session: 'main-session', cwd: dataDir, model: 'claude-opus-5-5', text: 'status?' }, new AbortController().signal), result.result);
+  const totals = ledger.totals();
+  assert.ok(Math.abs(totals.costUSD - 2.01) < 1e-9, `cost ${totals.costUSD}`);
+  assert.equal(totals.models['claude-opus-5-5'].inputTokens, 1010); assert.equal(totals.models['claude-opus-5-5'].outputTokens, 130);
+  assert.equal(totals.models['claude-opus-5-5'].cacheReadInputTokens, 5000); assert.equal(totals.sessions, 2);
+});

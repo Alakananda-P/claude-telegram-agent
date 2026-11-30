@@ -5,7 +5,11 @@ import type { StateStore, TelegramOutage } from './state.js';
 
 interface PollClient { call<T>(method: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<T> }
 export interface PollAnswer { poll_id: string; option_ids?: number[]; user?: { id: number }; voter?: { id: number } }
-interface PollOptions { now?: () => number; wait?: (ms: number, signal: AbortSignal) => Promise<void> }
+interface PollOptions { now?: () => number; wait?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** R2-1: one owner alert when another process polls this bot token (HTTP 409); polling backs off instead of exiting. */
+  onConflict?: () => Promise<void> }
+/** R2-1: 409 backoff: 30 s, 60 s, 120 s, 240 s, then every 5 minutes. A new alert needs a new streak and 30 minutes of quiet. */
+export const CONFLICT_BACKOFF_MS = { base: 30_000, max: 300_000, alertGap: 30 * 60_000 };
 
 function safeReason(error: unknown): string {
   if (!(error instanceof TelegramError)) return 'unclassified';
@@ -18,6 +22,7 @@ export async function poll(client: PollClient, store: StateStore, handle: (messa
   const wait = options.wait ?? ((ms, signal) => delay(ms, undefined, { signal }).catch(() => {}));
   let failures = store.data.health?.telegramOutage?.failures ?? 0;
   let connected = false; let saveWarned = false;
+  let conflicts = 0, conflictAlertedAt: number | undefined;
   // B6: a full or failing disk must not stop polling; warn once per failure streak.
   const save = async () => {
     try { await store.save(); saveWarned = false; }
@@ -34,7 +39,20 @@ export async function poll(client: PollClient, store: StateStore, handle: (messa
       const outage = health.telegramOutage ??= { startedAt: new Date(now()).toISOString(), failures, reason: safeReason(error) };
       outage.failures = failures; outage.reason = safeReason(error);
       await save();
-      if (error instanceof TelegramError && [401, 403, 409].includes(error.code)) throw error;
+      if (error instanceof TelegramError && [401, 403].includes(error.code)) throw error;
+      if (error instanceof TelegramError && error.code === 409) {
+        // R2-1: another getUpdates poller (or a webhook) uses this token. Exiting would only restart into the
+        // same conflict, so back off, tell the owner once, and resume as soon as the other process stops.
+        conflicts++;
+        if (conflicts === 1 && (conflictAlertedAt === undefined || now() - conflictAlertedAt >= CONFLICT_BACKOFF_MS.alertGap)) {
+          conflictAlertedAt = now();
+          try { await options.onConflict?.(); } catch { console.warn('Telegram conflict alert could not be delivered; polling keeps retrying.'); }
+        }
+        const conflictMs = Math.min(CONFLICT_BACKOFF_MS.max, CONFLICT_BACKOFF_MS.base * 2 ** Math.min(conflicts - 1, 4));
+        console.warn(`Telegram polling conflict (telegram_409): another process is polling this bot; retrying in ${Math.round(conflictMs / 1000)} s.`);
+        await wait(conflictMs, signal);
+        continue;
+      }
       const backoff = Math.min(30_000, 1000 * 2 ** Math.min(failures - 1, 5));
       // B6: honour Telegram's retry_after on 429 (capped at one hour).
       const retryMs = error instanceof TelegramError && error.code === 429 && error.retryAfter > 0 ? Math.min(3_600_000, Math.max(backoff, error.retryAfter * 1000)) : backoff;
@@ -52,7 +70,7 @@ export async function poll(client: PollClient, store: StateStore, handle: (messa
     }
     await save();
     if (!connected || failures) console.log(`Telegram polling connected; recoveredFailures=${failures}${recovered ? '; outageMs=' + recovered.durationMs + '; reason=' + recovered.reason : ''}.`);
-    connected = true; failures = 0;
+    connected = true; failures = 0; conflicts = 0;
     // A best-effort recovery notice must never throw fetched owner updates away.
     if (recovered && recovered.durationMs >= 60_000) {
       try { await onRecovery?.(recovered.failures, recovered); }
@@ -70,7 +88,7 @@ export async function poll(client: PollClient, store: StateStore, handle: (messa
         if (update.callback_query && handleCallback) await handleCallback(update.callback_query);
         if (update.poll_answer && handlePollAnswer) await handlePollAnswer(update.poll_answer);
       } catch (error) {
-        if (error instanceof TelegramError && [401, 403, 409].includes(error.code)) throw error;
+        if (error instanceof TelegramError && [401, 403].includes(error.code)) throw error;
         if (signal.aborted) return;
         console.warn(`Update ${update.update_id} could not be handled (${error instanceof TelegramError ? safeReason(error) : error instanceof Error ? error.name : 'unknown'}); polling continues.`);
       }

@@ -57,6 +57,18 @@ export function apiFailureMessage(kind: string, plan: ApiPlan, options: { attemp
   return `${apiReason(kind)}${tried} The queue is paused; ${subject} is saved and runs automatically ${when} (checked ${checks}).${started} /stop cancels it.`;
 }
 
+/** Finding 3: tools that only read or plan; using them does not change files or outside systems. */
+const READ_ONLY_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'TodoWrite', 'ToolSearch', 'WebSearch', 'WebFetch', 'ExitPlanMode', 'EnterPlanMode']);
+/** Finding 3: an 'effect' event names the tool for a real tool call; answer text carries no tool and is not a side effect.
+ * Any tool outside the read-only set (commands, edits, MCP tools, helpers) may have changed something. */
+export function sideEffectTool(tool: string | undefined): boolean { return !!tool && !READ_ONLY_TOOLS.has(tool); }
+
+/** Finding 3: an API failure after tools ran is never re-run automatically; the owner decides with Retry. */
+export function apiToolsUsedMessage(kind: string, options: { scheduled?: boolean } = {}): string {
+  const subject = options.scheduled ? 'This scheduled task' : 'Your task';
+  return `${apiReason(kind)} ${subject} had already used tools (commands, file edits, messages or other actions may have happened), so it was not re-run automatically, to avoid repeating them. Check what was done, then tap Retry (here or in /queue) when Claude works again.`;
+}
+
 /** Prefix for the automatic re-run, so Claude continues instead of repeating finished work. */
 export function apiRerunNote(retry: ApiRetry): string {
   return `[Host notice: automatic re-run after a Claude API failure (${retry.kind.replace(/_/g, ' ')}).${retry.usedTools ? ' Some of this work was already done before the failure.' : ''} Check this conversation and the current files for what was already answered or done, continue only the remaining work, and do not repeat completed actions.]\n\n`;

@@ -1,26 +1,39 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ChatArchive } from '../src/chats.js';
-import { Controller, extendedDeadline, timeLimitNotice, resumeSession } from '../src/controller.js';
-import { AgentSafetyError, AgentApiError, type Runner, type AgentRequest } from '../src/agent.js';
-import { loadConfig } from '../src/config.js';
-import { StateStore } from '../src/state.js';
+import { Controller, extendedDeadline, timeLimitNotice, resumeSession, istTime, UPGRADE_REPOSITORY } from '../src/controller.js';
+import { AgentSafetyError, AgentApiError, type Runner, type AgentRequest, AgentError, type AgentEvent } from '../src/agent.js';
+import { loadConfig, type Config } from '../src/config.js';
+import { StateStore, pruneState, noteMessageId, STATE_LIMITS, type State } from '../src/state.js';
 import type { Message } from '../src/safety.js';
 import type { Buttons } from '../src/ui.js';
 import { parseModels } from '../src/models.js';
-import { UpdateError } from '../src/updater.js';
-import { TelegramError } from '../src/telegram.js';
+import { UpdateError, type Http, type Updates } from '../src/updater.js';
+import { TelegramError, type ProfileChange } from '../src/telegram.js';
 import { TranscriptionError, type TranscriptionService } from '../src/transcription.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { RenderEnvApprovals, RenderEnvClient, maskValue, RENDER_ENV_TTL_MS, type RenderHttp } from '../src/render-env.js';
+import { workspaceServer, AUTO_WORKSPACE_TOOL_NAMES } from '../src/workspace-tools.js';
+import { Automation, type Task } from '../src/automation.js';
+import { upgradeSelfCheck, updateVerdict } from '../src/upgrade-check.js';
+import { ResilientRunner } from '../src/recovery.js';
+import { KeyPool, messageProbe } from '../src/key-pool.js';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { SessionCatalog } from '../src/sessions.js';
+import { sideEffectTool } from '../src/api-pause.js';
+import type { QuickResponder } from '../src/live-steer.js';
 
 const message = (text: string): Message => ({ from: { id: 123 }, chat: { id: 123, type: 'private' }, text });
 const photo = (id: string, group?: string): Message => ({ ...message(''), media_group_id: group, photo: [{ file_id: id + '-small', width: 100, height: 100 }, { file_id: id + '-large', width: 1200, height: 900 }] });
 const video = (id: string, group?: string): Message => ({ ...message(''), media_group_id: group, video: { file_id: id, width: 640, height: 360, duration: 2, file_size: 8, thumbnail: { file_id: id + '-thumb' } } } as Message);
-async function setup(runner?: Runner, transcriber?: TranscriptionService) {
+async function setup(runner?: Runner, transcriber?: TranscriptionService, extraEnv: Record<string, string> = {}) {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-agent-controller-'));
-  const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'test-only', DATA_DIR: dataDir });
+  const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'test-only', DATA_DIR: dataDir, ...extraEnv });
   const store = await StateStore.open(path.join(dataDir, 'bot', 'state.json'));
   const replies: string[] = [];
   const deleted: number[] = [];
@@ -30,6 +43,8 @@ async function setup(runner?: Runner, transcriber?: TranscriptionService) {
   const acknowledgements: string[] = [];
   const calls: AgentRequest[] = [];
   const downloads: string[] = []; const files: string[] = [];
+  // Like Telegram: each panel scope has one current message (an edit keeps the tapped message id).
+  const panelIds = new Map<string, number>(); let nextPanelId = 5000;
   const sender = { async send(_chat: number, text: string) { replies.push(text); },
     async temporary(_chat: number, text: string) { indicators.push(text); return 99; },
     async edit(_chat: number, _id: number, text: string) { indicators.push(text); },
@@ -37,7 +52,8 @@ async function setup(runner?: Runner, transcriber?: TranscriptionService) {
     async typing() {},
     async clear() { screens.push([...replies]); replies.length = 0; return true; },
     async queueClear() { screens.push([...replies]); replies.length = 0; },
-    async panel(_chat: number, text: string, buttons: Buttons, editId?: number) { replies.push(text); panels.push({ text, buttons, editId }); },
+    async panel(_chat: number, text: string, buttons: Buttons, editId?: number, scope = 'controls') { replies.push(text); panels.push({ text, buttons, editId }); panelIds.set(scope, editId ?? ++nextPanelId); },
+    panelMessageId(_chat: number, scope: string) { return panelIds.get(scope); },
     async acknowledge(id: string) { acknowledgements.push(id); },
     async sendFile(_chat: number, name: string, bytes: Uint8Array) { files.push(name); replies.push(Buffer.from(bytes).toString()); },
     async download(fileId: string) { downloads.push(fileId); return Buffer.from('uploaded'); } };
@@ -412,13 +428,13 @@ test('plan approval: the plan and buttons reach the owner; a tap approves and a 
     const second = await request.planApproval!('Revised plan', abort.signal);
     return { text: 'Decisions: ' + JSON.stringify([first, second]), session: 'plan-chat', cumulativeCost: 0 };
   } };
-  const { bot, replies, panels } = await setup(runner);
+  const { bot, replies, panels, sender } = await setup(runner);
   const until = async (check: () => boolean) => { for (let i = 0; i < 400 && !check(); i++) await new Promise(r => setTimeout(r, 5)); assert.ok(check()); };
   const tokenOf = (n: number) => panels.filter(p => p.buttons.flat().some(b => b.callback_data.startsWith('planok ')))[n]?.buttons.flat().find(b => b.callback_data.startsWith('planok '))!.callback_data.split(' ')[1];
   await bot.handle(message('plan the bill work'));
   await until(() => !!tokenOf(0));
   assert.ok(replies.some(r => r.includes('1. Read the bills')));
-  const tap = (data: string) => bot.callback({ id: 'plan-tap', from: { id: 123 }, message: { ...message(''), message_id: 801 }, data });
+  const tap = (data: string) => bot.callback({ id: 'plan-tap', from: { id: 123 }, message: { ...message(''), message_id: sender.panelMessageId(123, 'plan-approval') }, data });
   await tap('planok ' + tokenOf(0));
   await until(() => !!tokenOf(1));
   await tap('planok ' + tokenOf(0)); assert.match(replies.at(-1)!, /no longer pending/i);
@@ -429,37 +445,39 @@ test('plan approval: the plan and buttons reach the owner; a tap approves and a 
 });
 
 test('/update: not configured, confirm backs up then deploys, a failed build is reported, a failed backup deploys nothing', async () => {
-  const { bot, replies, panels, store } = await setup();
+  const { bot, replies, panels, store, sender } = await setup();
   await bot.handle(message('/update')); assert.match(replies.at(-1)!, /not configured/i);
   const live = { id: 'dep-live', commit: 'a'.repeat(40), status: 'live' }; const target = 'b'.repeat(40);
   const done: string[] = []; let backupFails = false;
   bot.updates = { liveDeploy: async () => live, mainCommit: async () => target, changes: async () => ['Fix the hang'],
+    compare: async () => ({ status: 'ahead', titles: ['Fix the hang'] }), pendingDeploy: async () => undefined,
     backup: async commit => { done.push('backup ' + commit.slice(0, 1)); if (backupFails) throw new UpdateError('GitHub returned HTTP 500.'); return 'snap'; },
     deploy: async commit => { done.push('deploy ' + commit.slice(0, 1)); return 'dep-new'; },
     deployStatus: async id => ({ id, commit: target, status: 'build_failed' }), rollback: async () => 'never' };
   bot.updatePollMs = 5;
   const tokenOf = () => panels.at(-1)!.buttons.flat().find(b => b.callback_data.startsWith('updateok '))!.callback_data.split(' ')[1];
-  const tap = (data: string, from = 123) => bot.callback({ id: 'u', from: { id: from }, message: { ...message(''), message_id: 70 }, data });
+  const tap = (data: string, from = 123) => bot.callback({ id: 'u', from: { id: from }, message: { ...message(''), message_id: sender.panelMessageId(123, 'update') }, data });
   await bot.handle(message('/update'));
   assert.match(panels.at(-1)!.text, /Live: aaaaaaa\nNew: bbbbbbb/); assert.match(panels.at(-1)!.text, /Fix the hang/);
   await tap('updateok ' + tokenOf(), 999); assert.deepEqual(done, [], 'only the owner can confirm');
   await tap('updateok deadbeef'); assert.deepEqual(done, []); assert.match(replies.at(-1)!, /expired/);
-  await bot.handle(message('/update')); await tap('updateok ' + tokenOf());
+  await bot.handle(message('/update')); await tap('updateok ' + tokenOf()); await bot.pendingDeployWork;
   assert.deepEqual(done, ['backup a', 'deploy b']);
   assert.deepEqual({ ...store.data.update, startedAt: undefined }, { previousDeployId: 'dep-live', previousCommit: live.commit, targetCommit: target, deployId: 'dep-new', startedAt: undefined });
   for (let i = 0; i < 200 && !replies.some(r => /Update failed/.test(r)); i++) await new Promise(r => setTimeout(r, 5));
   assert.match(replies.find(r => /Update failed/.test(r))!, /build failed\). The old version keeps running/);
   assert.equal(store.data.update!.result, 'build_failed');
   done.length = 0; backupFails = true;
-  await bot.handle(message('/update')); await tap('updateok ' + tokenOf());
+  await bot.handle(message('/update')); await tap('updateok ' + tokenOf()); await bot.pendingDeployWork;
   assert.deepEqual(done, ['backup a'], 'a failed backup stops the update before deploying'); assert.match(replies.at(-1)!, /Backup failed, so nothing was deployed/);
   await bot.handle(message('/update')); await tap('updateno ' + tokenOf()); assert.match(replies.at(-1)!, /cancelled/);
 });
 
 test('/de_update rolls back to the saved previous deploy after a tap, falling back to a deploy of the previous commit', async () => {
-  const { bot, replies, panels, store } = await setup();
+  const { bot, replies, panels, store, sender } = await setup();
   const done: string[] = []; let rollbackFails = false;
   bot.updates = { liveDeploy: async () => ({ id: 'dep-new', commit: 'b'.repeat(40), status: 'live' }), mainCommit: async () => 'b'.repeat(40), changes: async () => [], backup: async () => 'snap',
+    compare: async () => ({ status: 'identical', titles: [] }), pendingDeploy: async () => undefined,
     deploy: async commit => { done.push('deploy ' + commit.slice(0, 1)); return 'dep-redeploy'; },
     deployStatus: async id => ({ id, commit: 'a'.repeat(40), status: 'live' }),
     rollback: async id => { done.push('rollback ' + id); if (rollbackFails) throw new UpdateError('Render returned HTTP 500.'); return 'dep-rollback'; } };
@@ -467,7 +485,7 @@ test('/de_update rolls back to the saved previous deploy after a tap, falling ba
   await bot.handle(message('/de_update')); assert.match(replies.at(-1)!, /nothing to roll back/i);
   store.data.update = { previousDeployId: 'dep-live', previousCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40), deployId: 'dep-new', startedAt: new Date().toISOString() };
   const tokenOf = () => panels.at(-1)!.buttons.flat().find(b => b.callback_data.startsWith('deupdateok '))!.callback_data.split(' ')[1];
-  const tap = (data: string, from = 123) => bot.callback({ id: 'r', from: { id: from }, message: { ...message(''), message_id: 71 }, data });
+  const tap = (data: string, from = 123) => bot.callback({ id: 'r', from: { id: from }, message: { ...message(''), message_id: sender.panelMessageId(123, 'update') }, data });
   await bot.handle(message('/de_update')); assert.match(panels.at(-1)!.text, /aaaaaaa/);
   await tap('deupdateok ' + tokenOf(), 999); assert.deepEqual(done, [], 'only the owner can roll back');
   await tap('deupdateok ' + tokenOf());
@@ -484,6 +502,7 @@ test('after /update the new version reports itself live once, or rolls back by i
   const { bot, replies, store } = await setup();
   const done: string[] = [];
   bot.updates = { liveDeploy: async () => ({ id: 'dep-new', commit: 'b'.repeat(40), status: 'live' }), mainCommit: async () => 'b'.repeat(40), changes: async () => [], backup: async () => 'snap',
+    compare: async () => ({ status: 'identical', titles: [] }), pendingDeploy: async () => undefined,
     deploy: async commit => { done.push('deploy ' + commit.slice(0, 1)); return 'dep-redeploy'; }, deployStatus: async id => ({ id, commit: 'a'.repeat(40), status: 'live' }),
     rollback: async id => { done.push('rollback ' + id); return 'dep-rollback'; } };
   bot.updatePollMs = 5;
@@ -505,11 +524,13 @@ test('after /update the new version reports itself live once, or rolls back by i
 test('Render and GitHub keys never reach Telegram, even if an error text carried one', async () => {
   const { bot, replies, panels, config } = await setup();
   config.updateKeys = ['rnd_secret_test_value', 'github_pat_secret_test_value'];
-  bot.updates = { liveDeploy: async () => { throw new UpdateError('Render said rnd_secret_test_value is wrong'); }, mainCommit: async () => 'b'.repeat(40), changes: async () => [],
-    backup: async () => 'snap', deploy: async () => 'd', deployStatus: async id => ({ id, commit: '', status: 'live' }), rollback: async () => 'r' };
+  const updates = { liveDeploy: async (): Promise<{ id: string; commit: string; status: string }> => { throw new UpdateError('Render said rnd_secret_test_value is wrong'); }, mainCommit: async () => 'b'.repeat(40), changes: async () => [],
+    compare: async () => ({ status: 'ahead' as const, titles: [] as string[] }), pendingDeploy: async () => undefined,
+    backup: async () => 'snap', deploy: async () => 'd', deployStatus: async (id: string) => ({ id, commit: '', status: 'live' }), rollback: async () => 'r' };
+  bot.updates = updates;
   await bot.handle(message('/update'));
-  bot.updates.liveDeploy = async () => ({ id: 'dep', commit: 'a'.repeat(40), status: 'live' });
-  bot.updates.changes = async () => ['Use github_pat_secret_test_value here'];
+  updates.liveDeploy = async () => ({ id: 'dep', commit: 'a'.repeat(40), status: 'live' });
+  updates.compare = async () => ({ status: 'ahead' as const, titles: ['Use github_pat_secret_test_value here'] });
   await bot.handle(message('/update'));
   const shown = JSON.stringify([replies, panels]);
   assert.doesNotMatch(shown, /rnd_secret_test_value|github_pat_secret_test_value/);
@@ -564,7 +585,7 @@ test('/files lists only output/ (sorted, capped) and never names private-looking
   const empty = await setup(); await empty.bot.handle(message('/files')); assert.match(empty.replies.at(-1)!, /No files in output/);
 });
 
-test('/get applies the deliver_file checks: key files, credential content and unreadable files give clear reasons', async () => {
+test('/get sends key files on explicit request (owner full access); credential content and unreadable files give clear reasons', async () => {
   const { bot, replies, files, dataDir } = await setup();
   const root = path.join(dataDir, 'workspaces', 'default'); await mkdir(path.join(root, '.secrets'), { recursive: true });
   await writeFile(path.join(root, '.secrets', 'keys.txt'), 'x'); await writeFile(path.join(root, 'kaggle.json'), '{}'); await writeFile(path.join(root, '.netrc'), 'x');
@@ -573,7 +594,7 @@ test('/get applies the deliver_file checks: key files, credential content and un
   for (const f of ['.secrets/keys.txt', 'kaggle.json', '.netrc']) { await bot.handle(message('/get ' + f)); }
   await bot.handle(message('/get notes.txt')); assert.match(replies.at(-1)!, /API key or token/);
   if (process.getuid?.() !== 0) { await bot.handle(message('/get locked.txt')); assert.match(replies.at(-1)!, /permission/); }
-  await bot.handle(message('/get ok.txt')); assert.deepEqual(files, ['.secrets/keys.txt', 'kaggle.json', '.netrc', 'ok.txt']);
+  await bot.handle(message('/get ok.txt')); assert.deepEqual(files, ['keys.txt', 'kaggle.json', '.netrc', 'ok.txt']);
 });
 
 test('a progress indicator that cannot be deleted is neutralised, so no helper text stays behind as a message', async () => {
@@ -1002,14 +1023,25 @@ test('W48-09: transient retries stop after three, then the task waits for a heal
   assert.match(replies.join('\n'), /stopped retrying automatically after 6 failed attempts/);
   assert.ok(panels.at(-1)!.buttons.flat().some(b => b.callback_data === 'taskretry ' + store.data.tasks![0].id));
 });
-test('W48-09: a task that already used tools is re-run with a note to continue, not repeat', async () => {
+test('W48-09 / finding 3: a text-only API failure is re-run with a note to continue; after a real tool call it waits for Retry', async () => {
   const prompts: string[] = []; let runs = 0;
-  const { bot, store } = await setup({ async run(r, emit) { runs++; prompts.push(r.prompt); await emit({ type: 'session', id: 'tools-' + runs }); if (runs === 1) { await emit({ type: 'effect', tool: 'Bash' }); throw new AgentApiError('billing_error', 'Billing'); } return { text: 'done', session: 'tools-' + runs, cumulativeCost: 0 }; } });
-  await bot.handle(message('run the tools')); await bot.idle();
-  assert.equal(store.data.tasks![0].apiRetry?.usedTools, true);
+  const { bot, store, replies, panels } = await setup({ async run(r, emit) { runs++; prompts.push(r.prompt); await emit({ type: 'session', id: 'tools-' + runs });
+    if (runs === 1) { await emit({ type: 'effect' }); await emit({ type: 'effect', tool: 'Read' }); throw new AgentApiError('billing_error', 'Billing'); }
+    if (runs === 3) { await emit({ type: 'effect', tool: 'Bash' }); throw new AgentApiError('billing_error', 'Billing'); }
+    return { text: 'done', session: 'tools-' + runs, cumulativeCost: 0 }; } });
+  await bot.handle(message('run the reads')); await bot.idle();
+  assert.equal(store.data.tasks![0].status, 'queued', 'answer text and read-only tools are no side effects: saved for the automatic re-run');
   const keys = bot['keys']; await keys.success(keys.list()[0].id, 'check'); await bot.idle();
-  assert.equal(runs, 2); assert.match(prompts[1], /automatic re-run after a Claude API failure \(billing error\).*already done.*do not repeat/s); assert.match(prompts[1], /run the tools$/);
+  assert.equal(runs, 2); assert.match(prompts[1], /automatic re-run after a Claude API failure \(billing error\).*do not repeat/s); assert.match(prompts[1], /run the reads$/);
   assert.doesNotMatch(prompts[0], /Host notice/);
+  await bot.handle(message('run the tools')); await bot.idle();
+  const task = store.data.tasks!.at(-1)!;
+  assert.equal(task.status, 'failed', 'a task that ran a command is never re-run automatically');
+  assert.equal(task.apiRetry, undefined); assert.equal(store.data.queuePaused, true, 'a billing failure still pauses the queue');
+  assert.match(replies.join('\n'), /had already used tools.*not re-run automatically.*tap Retry/s);
+  assert.ok(panels.at(-1)!.buttons.flat().some(b => b.callback_data === 'taskretry ' + task.id));
+  await keys.success(keys.list()[0].id, 'check'); await bot.idle();
+  assert.equal(runs, 3, 'recovery does not re-run it'); assert.equal(task.status, 'failed');
 });
 test('M2: billing failures still pause the queue', async () => {
   const { bot, store } = await setup({ async run(_r, emit) { await emit({ type: 'session', id: 'bill' }); throw new AgentApiError('billing_error', 'Billing'); } });
@@ -1214,3 +1246,860 @@ test('header shows typing while background work runs and stops when it ends (bot
   await new Promise(r => setTimeout(r, 40));
   assert.equal(typing.length, seen, 'typing stops when no background work is left');
 });
+
+test('R2-2: automatic output/ delivery never sends credential files and names what it skipped', async () => {
+  const { bot, files, replies } = await setup({ async run(request, emit) {
+    await emit({ type: 'session', id: 'cred-chat' }); await mkdir(path.join(request.cwd, 'output', '.ssh'), { recursive: true });
+    for (const f of ['report.csv', 'token.json', 'service-account-prod.json', '.ssh/notes.txt']) await writeFile(path.join(request.cwd, 'output', f), 'x');
+    return { text: 'Report ready', session: 'cred-chat', cumulativeCost: 0 };
+  } });
+  await bot.handle(message('make the report')); await bot.idle();
+  assert.deepEqual(files, ['report.csv']);
+  const note = replies.find(r => /credential file/.test(r))!;
+  assert.match(note, /output\/token\.json/); assert.match(note, /output\/service-account-prod\.json/); assert.match(note, /output\/\.ssh\/notes\.txt/); assert.match(note, /\/get/);
+});
+
+test('R2-2: /backup files lists the credential-bearing project files it left out instead of failing', async () => {
+  const { bot, files, replies, dataDir } = await setup(undefined, undefined, { BACKUP_ENCRYPTION_KEY: 'ab'.repeat(32) });
+  const root = path.join(dataDir, 'workspaces', 'default'); await mkdir(root, { recursive: true });
+  await writeFile(path.join(root, 'notes.txt'), 'plain'); await writeFile(path.join(root, '.env'), 'X=1'); await writeFile(path.join(root, 'creds.txt'), 'token ya29.' + 'a'.repeat(30));
+  await bot.handle(message('/backup files'));
+  assert.equal(files.length, 1); assert.match(files[0], /\.ctab$/);
+  const text = replies.at(-1)!;
+  assert.match(text, /Encrypted backup sent/); assert.match(text, /Not included \(2 credential-bearing project file/);
+  assert.match(text, /default\/\.env \(credential file\)/); assert.match(text, /default\/creds\.txt \(contains a key or token\)/);
+});
+
+// ----- approval-guard.test.ts (folded into this file to keep an upgrade within the 40-file publish limit) -----
+{
+const message = (text: string): Message => ({ from: { id: 123 }, chat: { id: 123, type: 'private' }, text });
+
+async function setup() {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-approval-guard-'));
+  const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'test-only', DATA_DIR: dataDir });
+  const store = await StateStore.open(path.join(dataDir, 'bot', 'state.json'));
+  const replies: string[] = [], panels: { text: string; buttons: Buttons; scope: string; id: number }[] = [], applied: ProfileChange[] = [];
+  // Like Telegram: each scope has one current panel message; an edit (tapped panel) keeps its message id.
+  const current = new Map<string, number>(); let next = 700;
+  const sender = { async send(_c: number, text: string) { replies.push(text); }, async temporary() { return 1; }, async edit() {}, async remove() {}, async typing() {},
+    async panel(_c: number, text: string, buttons: Buttons, editId?: number, scope = 'controls') { const id = editId ?? ++next; current.set(scope, id); panels.push({ text, buttons, scope, id }); replies.push(text); },
+    panelMessageId(_c: number, scope: string) { return current.get(scope); },
+    async sendFile() {}, async download() { return Buffer.from(''); },
+    async botProfile() { return { id: 1, name: 'A', description: '', shortDescription: '', photoCount: 0 }; }, async applyProfile(change: ProfileChange) { applied.push(change); return ['name']; } };
+  const bot = new Controller(config, store, sender, { async run() { return { text: 'done', session: 's', cumulativeCost: 0 }; } });
+  const root = path.join(dataDir, 'proj'); await mkdir(root, { recursive: true }); await writeFile(path.join(root, 'me.jpg'), 'jpeg');
+  const tap = (data: string, messageId: number | undefined) => bot.callback({ id: 'cb', from: { id: 123 }, message: { ...message(''), message_id: messageId }, data });
+  return { bot, replies, panels, applied, sender, root, tap };
+}
+
+test('an approval button counts only on its tracked host panel; a forged button on any other message is ignored with a notice', async () => {
+  const { bot, replies, applied, sender, root, tap } = await setup();
+  const request = await bot.requestProfileChange(root, { name: 'Myra' });
+  const panelId = sender.panelMessageId(123, 'profile-' + request.id)!;
+  await tap('profileok ' + request.id, panelId + 50);
+  assert.equal(applied.length, 0, 'a copied/forged button never approves'); assert.match(replies.at(-1)!, /not on the current approval message/);
+  await tap('profileok ' + request.id, undefined); assert.equal(applied.length, 0);
+  await tap('upgradeconfirm abcdef12', 999); assert.match(replies.at(-1)!, /not on the current approval message/);
+  await tap('updateok deadbeef', 999); assert.match(replies.at(-1)!, /not on the current approval message/);
+  await tap('profileok ' + request.id, panelId);
+  assert.equal(applied.length, 1); assert.equal(applied[0].name, 'Myra');
+});
+
+test('typed commands and reply-keyboard text never approve; /memory clear asks for a tap first', async () => {
+  const { bot, replies, applied, sender, root, tap, panels } = await setup();
+  const request = await bot.requestProfileChange(root, { name: 'Typed' });
+  // A reply-keyboard button sends its text as an ordinary owner message, exactly like typing it.
+  for (const text of ['/profileok ' + request.id, '/upgradeconfirm abcdef12', '/planok deadbeef', '/updateok deadbeef', '/deupdateok deadbeef', '/restorebackup confirm', '/taskconfirm t1', '/purgeconfirm chat-1', '/ppurgeok deadbeef', '/renvapply 0123456789abcdef']) {
+    await bot.handle(message(text));
+    assert.match(replies.at(-1)!, /Approvals work only by tapping the button on the approval message/, text);
+  }
+  assert.equal(applied.length, 0);
+  await bot.handle(message('/memory remember Keep this note'));
+  await bot.handle(message('/memory clear'));
+  assert.match(panels.at(-1)!.text, /Clear shared memory\?/); assert.equal(panels.at(-1)!.scope, 'memory-clear');
+  await bot.handle(message('/memory')); assert.match(replies.at(-1)!, /Keep this note/, 'typed /memory clear did not clear');
+  await bot.handle(message('/memory clear'));
+  await tap('memory clear', 4242); await bot.handle(message('/memory')); assert.match(replies.at(-1)!, /Keep this note/, 'a tap elsewhere did not clear');
+  await bot.handle(message('/memory clear'));
+  await tap('memory clear', sender.panelMessageId(123, 'memory-clear'));
+  await bot.handle(message('/memory')); assert.doesNotMatch(replies.at(-1)!, /Keep this note/);
+});
+
+test('Render env buttons bind to their renv- panel scope (first 8 token characters)', async () => {
+  const { replies, tap, sender } = await setup();
+  const token = '0123456789abcdef';
+  await tap('renvapply ' + token, 555); assert.match(replies.at(-1)!, /not on the current approval message/);
+  await (sender as { panel: (c: number, t: string, b: Buttons, e?: number, s?: string) => Promise<void> }).panel(123, 'Change Render env?', [], undefined, 'renv-' + token.slice(0, 8));
+  const count = replies.length;
+  await tap('renvno ' + token, sender.panelMessageId(123, 'renv-01234567'));
+  assert.ok(!replies.slice(count).some(r => /not on the current approval message/.test(r)), 'a tap on the tracked renv panel passes the binding check');
+});
+}
+
+// ----- render-env.test.ts (folded into this file to keep an upgrade within the 40-file publish limit) -----
+{
+const VALUE = 'sk-proj-SUPERSECRETVALUE0123456789abcdef', OTHER = 'xyzLONGOTHERVALUE987654';
+const RENDER_KEY = 'rnd_testRenderKeyAAAAAAAAAAAAAAAA';
+type Call = { url: string; method: string; auth?: string; body?: string };
+function mockRender(options: { failSet?: string; live?: string } = {}) {
+  const calls: Call[] = [];
+  const http: RenderHttp = async (url, init) => {
+    calls.push({ url, method: init.method, auth: init.headers.authorization, body: init.body });
+    const json = (data: unknown, status = 200) => ({ ok: status < 300, status, json: async () => data });
+    if (init.method === 'GET' && url.includes('/env-vars')) return json([{ envVar: { key: 'OPENAI_API_KEY', value: VALUE }, cursor: 'c1' }, { envVar: { key: 'LIVE_STEER', value: 'true' }, cursor: 'c2' }]);
+    if (init.method === 'PUT') return url.endsWith('/' + options.failSet) ? json({ message: 'bad value ' + VALUE }, 400) : json({ key: url.split('/').at(-1), value: JSON.parse(init.body!).value });
+    if (init.method === 'DELETE') return url.endsWith('/GONE') ? json(undefined, 404) : json(undefined, 204);
+    if (init.method === 'GET' && url.includes('/deploys?')) return json([{ deploy: { id: 'dep-new', status: 'build_in_progress', commit: { id: 'f'.repeat(40) } } }, { deploy: { id: 'dep-live', status: 'live', commit: { id: options.live ?? 'a'.repeat(40) } } }]);
+    if (init.method === 'POST' && url.endsWith('/deploys')) return json({ id: 'dep-redeploy', status: 'created' }, 201);
+    return json(undefined, 404);
+  };
+  return { http, calls };
+}
+function host() {
+  const panels: { text: string; buttons: Buttons; scope: string; ttlMs: number; id: number }[] = [], said: string[] = [], dismissed: string[] = [];
+  let next = 500;
+  return { panels, said, dismissed, host: {
+    async panel(text: string, buttons: Buttons, scope: string, ttlMs: number) { const id = ++next; panels.push({ text, buttons, scope, ttlMs, id }); return id; },
+    async dismiss(scope: string) { dismissed.push(scope); }, async say(text: string) { said.push(text); },
+  } };
+}
+const captureLogs = () => {
+  const lines: string[] = []; const saved = { log: console.log, warn: console.warn, error: console.error };
+  for (const k of ['log', 'warn', 'error'] as const) console[k] = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
+  return { lines, restore: () => Object.assign(console, saved) };
+};
+const changes = () => [{ key: 'OPENAI_API_KEY', action: 'set' as const, value: VALUE }, { key: 'OLD_FLAG', action: 'delete' as const }, { key: 'SHORT', action: 'set' as const, value: 'true' }];
+
+test('R2-3: render_env_change only stages: no Render call before approval; panel lists keys and actions with masked values', async () => {
+  const render = mockRender(), h = host(); const logs = captureLogs();
+  let result;
+  try { result = await new RenderEnvApprovals(() => new RenderEnvClient(RENDER_KEY, 'srv-bot', render.http), h.host).request(changes(), 'Rotate the OpenAI key'); }
+  finally { logs.restore(); }
+  assert.equal(render.calls.length, 0, 'nothing changes before approval');
+  const panel = h.panels[0];
+  assert.equal(panel.ttlMs, RENDER_ENV_TTL_MS); assert.equal(panel.ttlMs, 30 * 60_000);
+  assert.match(panel.text, /Set OPENAI_API_KEY = "sk-p…" \(40 chars\)/); assert.match(panel.text, /Delete OLD_FLAG/); assert.match(panel.text, /Set SHORT = \(4 chars, hidden\)/); assert.match(panel.text, /Rotate the OpenAI key/);
+  assert.deepEqual(panel.buttons.flat().map(b => b.text), ['Apply only', 'Apply + redeploy', 'Cancel']);
+  const token = panel.buttons[0][0].callback_data.split(' ')[1]; assert.match(token, /^[a-f0-9]{16}$/);
+  const everywhere = JSON.stringify(result) + JSON.stringify(h.panels) + logs.lines.join('\n');
+  for (const secret of [VALUE, 'SUPERSECRET', 'true"', RENDER_KEY]) assert.ok(!everywhere.includes(secret), 'no value in panel, tool result or logs');
+  assert.ok(!JSON.stringify(result).includes(token), 'the approval token is host-only');
+  assert.deepEqual(result!.changes, [{ key: 'OPENAI_API_KEY', action: 'set' }, { key: 'OLD_FLAG', action: 'delete' }, { key: 'SHORT', action: 'set' }]);
+  assert.equal(maskValue(''), '(empty)'); assert.equal(maskValue('12345678'), '(8 chars, hidden)'); assert.equal(maskValue('123456789'), '"1234…" (9 chars)');
+});
+
+test('R2-3: Apply only applies through the Render API once; a second tap, an expired request or a forged button change nothing', async () => {
+  const render = mockRender(), h = host(); let now = 1_000_000;
+  const approvals = new RenderEnvApprovals(() => new RenderEnvClient(RENDER_KEY, 'srv-bot', render.http), h.host, () => now);
+  await approvals.request(changes(), 'rotate');
+  const { id, buttons } = h.panels[0]; const apply = buttons[0][0].callback_data;
+  // A button on any other message (e.g. a model-posted copy) is ignored and keeps the request.
+  await approvals.decide(apply, 999); assert.equal(render.calls.length, 0); assert.match(h.said.at(-1)!, /not on the bot's Render env approval panel/);
+  const logs = captureLogs();
+  try { await approvals.decide(apply, id); } finally { logs.restore(); }
+  assert.deepEqual(render.calls.map(c => [c.method, c.url.replace('https://api.render.com/v1/services/srv-bot', '')]), [['PUT', '/env-vars/OPENAI_API_KEY'], ['DELETE', '/env-vars/OLD_FLAG'], ['PUT', '/env-vars/SHORT']]);
+  assert.ok(render.calls.every(c => c.auth === 'Bearer ' + RENDER_KEY));
+  assert.deepEqual(JSON.parse(render.calls[0].body!), { value: VALUE }); assert.deepEqual(JSON.parse(render.calls[2].body!), { value: 'true' });
+  assert.match(h.said.at(-1)!, /OPENAI_API_KEY set, OLD_FLAG deleted, SHORT set\. The new values take effect at the next deploy/);
+  assert.ok(!render.calls.some(c => c.url.includes('/deploys')), 'Apply only never deploys');
+  assert.ok(!(h.said.join('\n') + logs.lines.join('\n')).includes(VALUE));
+  assert.ok(h.dismissed.includes(h.panels[0].scope));
+  // Double tap: single use.
+  await approvals.decide(apply, id); assert.equal(render.calls.length, 3); assert.match(h.said.at(-1)!, /expired or was already used/);
+  // Expiry after 30 minutes.
+  await approvals.request([{ key: 'LATE', action: 'set', value: OTHER }], 'later');
+  now += RENDER_ENV_TTL_MS + 1;
+  await approvals.decide(h.panels[1].buttons[0][0].callback_data, h.panels[1].id);
+  assert.equal(render.calls.length, 3); assert.match(h.said.at(-1)!, /expired/);
+  // Cancel.
+  await approvals.request([{ key: 'NOPE', action: 'delete' }], 'test');
+  await approvals.decide(h.panels[2].buttons[1][0].callback_data, h.panels[2].id);
+  assert.equal(render.calls.length, 3); assert.match(h.said.at(-1)!, /cancelled\. Nothing changed/);
+  assert.equal(approvals.size, 0);
+});
+
+test('R2-3: Apply + redeploy redeploys the live commit, and never after a failed change', async () => {
+  const render = mockRender({ live: 'b'.repeat(40) }), h = host();
+  const approvals = new RenderEnvApprovals(() => new RenderEnvClient(RENDER_KEY, 'srv-bot', render.http), h.host);
+  await approvals.request([{ key: 'LIVE_STEER', action: 'set', value: 'false' }, { key: 'GONE', action: 'delete' }], 'turn off live steer');
+  await approvals.decide(h.panels[0].buttons[0][1].callback_data, h.panels[0].id);
+  const post = render.calls.find(c => c.method === 'POST')!;
+  assert.ok(post.url.endsWith('/services/srv-bot/deploys')); assert.deepEqual(JSON.parse(post.body!), { clearCache: 'do_not_clear', commitId: 'b'.repeat(40) });
+  assert.match(h.said.at(-1)!, /LIVE_STEER set, GONE was already absent\. Redeploy of the live version bbbbbbb started/);
+  const failing = mockRender({ failSet: 'BAD' }), h2 = host();
+  const second = new RenderEnvApprovals(() => new RenderEnvClient(RENDER_KEY, 'srv-bot', failing.http), h2.host);
+  await second.request([{ key: 'BAD', action: 'set', value: OTHER }, { key: 'OK', action: 'set', value: OTHER }], 'x');
+  await second.decide(h2.panels[0].buttons[0][1].callback_data, h2.panels[0].id);
+  assert.ok(!failing.calls.some(c => c.url.includes('/deploys')), 'no redeploy after a failed change');
+  assert.match(h2.said.at(-1)!, /OK set\. Failed: BAD \(Render returned HTTP 400\)\. The redeploy was not started/);
+  assert.ok(!h2.said.join('\n').includes(VALUE) && !h2.said.join('\n').includes(OTHER), 'Render error bodies are never echoed');
+});
+
+test('R2-3: render_env_list returns names only; bad input and missing configuration are refused before any panel', async () => {
+  const render = mockRender(), h = host();
+  const approvals = new RenderEnvApprovals(() => new RenderEnvClient(RENDER_KEY, 'srv-bot', render.http), h.host);
+  const listed = await approvals.list();
+  assert.deepEqual(listed.keys, ['LIVE_STEER', 'OPENAI_API_KEY']); assert.ok(!JSON.stringify(listed).includes(VALUE) && !JSON.stringify(listed).includes('true'));
+  await assert.rejects(approvals.request([{ key: '1BAD', action: 'set', value: 'x' }], 'r'), /letters, digits/);
+  await assert.rejects(approvals.request([{ key: 'A', action: 'set' }], 'r'), /Give a value/);
+  await assert.rejects(approvals.request([{ key: 'A', action: 'delete', value: 'x' }], 'r'), /Do not give a value/);
+  await assert.rejects(approvals.request([{ key: 'A', action: 'delete' }, { key: 'A', action: 'delete' }], 'r'), /twice/);
+  await assert.rejects(approvals.request([{ key: 'A', action: 'delete' }], '   '), /reason/);
+  assert.equal(h.panels.length, 0);
+  const unconfigured = new RenderEnvApprovals(() => undefined, h.host);
+  await assert.rejects(unconfigured.request([{ key: 'A', action: 'delete' }], 'r'), /not configured/); await assert.rejects(unconfigured.list(), /not configured/);
+  // A panel that cannot be tracked is never approvable, so nothing is staged.
+  const untracked = new RenderEnvApprovals(() => new RenderEnvClient(RENDER_KEY, 'srv-bot', render.http), { ...h.host, panel: async () => undefined });
+  await assert.rejects(untracked.request([{ key: 'A', action: 'delete' }], 'r'), /cannot be approved safely/); assert.equal(untracked.size, 0);
+});
+
+test('R2-3: the MCP tools are auto-allowed, never echo values, and say when unavailable', async () => {
+  assert.ok(AUTO_WORKSPACE_TOOL_NAMES.includes('mcp__workspace__render_env_change') && AUTO_WORKSPACE_TOOL_NAMES.includes('mcp__workspace__render_env_list'));
+  const root = await mkdtemp(path.join(tmpdir(), 'tg-renv-mcp-')), store = await StateStore.open(path.join(root, 'state.json'));
+  const render = mockRender(), h = host();
+  const approvals = new RenderEnvApprovals(() => new RenderEnvClient(RENDER_KEY, 'srv-bot', render.http), h.host);
+  for (const renderEnv of [approvals, undefined]) {
+    const server = workspaceServer({ root, project: 'default', automation: new Automation(store), deliver: async () => {}, backup: async () => {}, renderEnv });
+    const client = new Client({ name: 'renv', version: '1' }), [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.instance.connect(b); await client.connect(a);
+      const staged = await client.callTool({ name: 'render_env_change', arguments: { changes: [{ key: 'OPENAI_API_KEY', action: 'set', value: VALUE }], reason: 'rotate' } });
+      const listed = await client.callTool({ name: 'render_env_list', arguments: {} });
+      if (renderEnv) {
+        assert.ok(!staged.isError); assert.match(JSON.stringify(staged.content), /approvalRequested/); assert.ok(!JSON.stringify(staged.content).includes('SUPERSECRET'));
+        assert.match(JSON.stringify(listed.content), /OPENAI_API_KEY/); assert.ok(!JSON.stringify(listed.content).includes('SUPERSECRET'));
+      } else { assert.equal(staged.isError, true); assert.match(JSON.stringify(staged.content), /unavailable/); }
+    } finally { await client.close(); await server.instance.close(); }
+  }
+  assert.ok(!render.calls.some(c => c.method !== 'GET'), 'the tool itself never changes Render');
+});
+
+test('R2-3: through the controller, only a tap on the tracked host panel applies the change; typed commands never do', async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-renv-controller-'));
+  const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'test-only', DATA_DIR: dataDir, BOT_UPGRADE_RENDER_API_KEY: RENDER_KEY, BOT_UPGRADE_RENDER_SERVICE_ID: 'srv-bot' });
+  const store = await StateStore.open(path.join(dataDir, 'bot', 'state.json'));
+  const replies: string[] = [], panels: { text: string; buttons: Buttons }[] = []; let nextId = 700;
+  const sender = { async send(_c: number, text: string) { replies.push(text); }, async temporary() { return 99; }, async edit() {}, async remove() {}, async typing() {}, async acknowledge() {},
+    async sendFile() {}, async download() { return Buffer.from(''); }, async dismiss() {},
+    panelMessageId(chat: number, scope: string) { return store.data.uiMessages?.findLast(m => m.chat === chat && m.scope === scope)?.id; },
+    async panel(chat: number, text: string, buttons: Buttons, _editId?: number, scope = 'controls', ttlMs = 300000) {
+      panels.push({ text, buttons }); const id = ++nextId;
+      (store.data.uiMessages ??= []).push({ id, chat, kind: 'panel', scope, createdAt: Date.now(), expiresAt: Date.now() + ttlMs });
+    } };
+  const bot = new Controller(config, store, sender as never, { async run() { return { text: 'x', session: 's', cumulativeCost: 0 }; } });
+  const render = mockRender(); bot.renderHttp = render.http;
+  await bot.renderEnv().request([{ key: 'OPENAI_API_KEY', action: 'set', value: VALUE }], 'rotate');
+  const panelId = store.data.uiMessages!.at(-1)!.id, data = panels.at(-1)!.buttons[0][0].callback_data;
+  assert.ok(!panels.at(-1)!.text.includes(VALUE));
+  const msg = (id: number): Message => ({ message_id: id, from: { id: 123 }, chat: { id: 123, type: 'private' }, text: '' });
+  await bot.handle({ ...msg(1), text: '/' + data }); // typed text is never an approval
+  await bot.callback({ id: 'cb-forged', from: { id: 123 }, message: msg(panelId + 50), data });
+  await bot.callback({ id: 'cb-stranger', from: { id: 999 }, message: msg(panelId), data });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(render.calls.length, 0);
+  await bot.callback({ id: 'cb-owner', from: { id: 123 }, message: msg(panelId), data });
+  for (let i = 0; i < 200 && !replies.some(r => /Render env: OPENAI_API_KEY set/.test(r)); i++) await new Promise(r => setTimeout(r, 5));
+  assert.deepEqual(render.calls.map(c => c.method), ['PUT']);
+  await bot.callback({ id: 'cb-again', from: { id: 123 }, message: msg(panelId), data });
+  for (let i = 0; i < 200 && !replies.some(r => /already used/.test(r)); i++) await new Promise(r => setTimeout(r, 5));
+  assert.equal(render.calls.length, 1); assert.ok(!replies.join('\n').includes(VALUE));
+});
+}
+
+// ----- upgrade-check.test.ts (folded into this file to keep an upgrade within the 40-file publish limit) -----
+{
+const request = async (): Promise<AgentRequest> => ({ prompt: 'verify', cwd: '/tmp' });
+const tool = (name: string): AgentEvent => ({ type: 'effect', tool: 'mcp__workspace__' + name });
+const runner = (events: AgentEvent[], error?: Error): Runner => ({ async run(_r, emit) { for (const e of events) await emit(e); if (error) throw error; return { text: 'READY', session: 's', cumulativeCost: 0 }; } });
+const ok = async () => {}, fail = async () => { throw new Error('boom'); };
+
+test('R2-9: agentPassed comes only from the agent run; acceptance or backup failures make it unverified, never a rollback', async () => {
+  const passed = await upgradeSelfCheck({ acceptance: fail, backup: fail, runner: runner([tool('clock'), tool('validate_bill')]), request });
+  assert.equal(passed.agentPassed, true); assert.match(passed.unverified!, /acceptance check failed; the backup export failed/);
+  const clean = await upgradeSelfCheck({ acceptance: ok, backup: ok, runner: runner([tool('clock'), tool('validate_bill'), { type: 'step', session: 's', id: 'm', model: 'x', usage: { speed: 'fast' }, complete: true }]), request });
+  assert.equal(clean.agentPassed, true); assert.equal(clean.unverified, undefined); assert.equal(clean.speed, 'fast');
+  // Acceptance failing used to leave calledTools empty and roll back; now the agent still runs.
+  let ran = 0;
+  const still = await upgradeSelfCheck({ acceptance: fail, runner: { async run(r, emit) { ran++; return runner([tool('clock'), tool('validate_bill')]).run(r, emit, new AbortController()); } }, request });
+  assert.equal(ran, 1); assert.equal(still.agentPassed, true);
+});
+
+test('R2-9: Claude API errors and timeouts are unverified (no rollback); only a completed run without the tools, or a non-API failure, fails', async () => {
+  for (const kind of ['overloaded', 'rate_limit', 'credentials_exhausted', 'authentication_failed']) {
+    const r = await upgradeSelfCheck({ acceptance: ok, runner: runner([], new AgentApiError(kind, 'api')), request });
+    assert.equal(r.agentPassed, undefined, kind); assert.match(r.unverified!, /Claude API failed/);
+  }
+  const late = await upgradeSelfCheck({ acceptance: ok, runner: runner([tool('clock'), tool('validate_bill')], new AgentApiError('overloaded', 'x')), request });
+  assert.equal(late.agentPassed, true, 'the tools already worked before the API error');
+  const hang: Runner = { run: (_r, _e, abort) => new Promise((_resolve, reject) => abort.signal.addEventListener('abort', () => reject(new Error('aborted')))) };
+  const slow = await upgradeSelfCheck({ acceptance: ok, runner: hang, request, timeoutMs: 20 });
+  assert.equal(slow.agentPassed, undefined); assert.match(slow.unverified!, /timed out/);
+  const noTools = await upgradeSelfCheck({ acceptance: fail, runner: runner([tool('clock')]), request });
+  assert.equal(noTools.agentPassed, false); assert.equal(noTools.unverified, undefined, 'a real agent failure is reported as failed');
+  const broken = await upgradeSelfCheck({ acceptance: ok, runner: runner([], new AgentError('Claude configuration mismatch')), request });
+  assert.equal(broken.agentPassed, false);
+  const unprepared = await upgradeSelfCheck({ acceptance: ok, runner: runner([tool('clock'), tool('validate_bill')]), request: async () => { throw new Error('disk'); } });
+  assert.equal(unprepared.agentPassed, undefined); assert.match(unprepared.unverified!, /could not be prepared/);
+});
+
+test('R2-9: the probe runs through the key pool and uses the selected key, not a retired primary', async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-selfcheck-pool-'));
+  const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'sk-ant-primary-key-0000', ANTHROPIC_BACKUP_KEYS: JSON.stringify(['sk-ant-backup-key-1111']), DATA_DIR: dataDir });
+  const store = await StateStore.open(path.join(dataDir, 'bot', 'state.json'));
+  const pool = new KeyPool(config, store, async () => ({ ok: true }) as never); await pool.initialize();
+  const used: string[] = [];
+  // The primary key fails with an API error; the pool moves to the backup key and the check passes.
+  const factory = (c: Config): Runner => ({ async run(r, emit) { used.push(c.apiKey === config.apiKey ? 'primary' : 'backup'); if (c.apiKey === config.apiKey) throw new AgentApiError('authentication_failed', 'rejected'); return runner([tool('clock'), tool('validate_bill')]).run(r, emit, new AbortController()); } });
+  const result = await upgradeSelfCheck({ acceptance: ok, runner: new ResilientRunner(config, store, factory, 1, pool), request });
+  assert.deepEqual(used, ['primary', 'backup']); assert.equal(result.agentPassed, true);
+});
+
+test('R2-9: the /update verdict rolls back only for a failed agent run; anything unverified is reported, not rolled back', () => {
+  assert.deepEqual(updateVerdict({ agentPassed: true }), { agentPassed: true });
+  assert.deepEqual(updateVerdict({ agentPassed: false, unverified: undefined }), { agentPassed: false });
+  assert.deepEqual(updateVerdict({ agentPassed: true, unverified: 'the backup export failed' }), { agentPassed: undefined, unverified: 'the backup export failed' });
+  assert.deepEqual(updateVerdict({ agentPassed: undefined, unverified: 'the Claude API failed (overloaded)' }), { agentPassed: undefined, unverified: 'the Claude API failed (overloaded)' });
+  assert.deepEqual(updateVerdict({}), { agentPassed: undefined, unverified: 'the agent test did not run' });
+});
+}
+
+// ----- review-fixes-r1.test.ts (folded into this file to keep an upgrade within the 40-file publish limit) -----
+{
+const git = promisify(execFile);
+const OWNER = 123;
+const message = (text: string, id?: number): Message => ({ from: { id: OWNER }, chat: { id: OWNER, type: 'private' }, text, ...(id ? { message_id: id } : {}) });
+const until = async (check: () => boolean, label = 'condition') => { for (let i = 0; i < 400 && !check(); i++) await new Promise(r => setTimeout(r, 5)); assert.ok(check(), label); };
+const gate = () => { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; };
+/** A runner waiting on a gate still ends when its task is aborted, so a failing assertion cannot leave the file hanging. */
+const waitOr = (promise: Promise<void>, signal: AbortSignal) => Promise.race([promise, new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }))]);
+const bots: Controller[] = [];
+after(async () => { await Promise.all(bots.map(bot => Promise.race([bot.stop(), new Promise(resolve => setTimeout(resolve, 2000))]))); });
+
+async function setup(runner?: Runner, options: { env?: Record<string, string>; live?: QuickResponder } = {}) {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-review-r1-'));
+  const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: String(OWNER), ANTHROPIC_API_KEY: 'test-only', DATA_DIR: dataDir, ...options.env });
+  const store = await StateStore.open(path.join(dataDir, 'bot', 'state.json'));
+  const replies: string[] = [], panels: { text: string; buttons: Buttons; editId?: number; scope?: string }[] = [], dismissed: string[] = [];
+  const sender = {
+    panelHook: undefined as undefined | ((text: string) => Promise<void>),
+    sendHook: undefined as undefined | ((text: string) => Promise<void>),
+    async send(_chat: number, text: string) { await sender.sendHook?.(text); replies.push(text); },
+    async notice(_chat: number, text: string) { await sender.sendHook?.(text); replies.push(text); },
+    async panel(_chat: number, text: string, buttons: Buttons, editId?: number, scope?: string) { await sender.panelHook?.(text); replies.push(text); panels.push({ text, buttons, editId, scope }); },
+    async dismiss(_chat: number, scope?: string) { dismissed.push(scope ?? '*'); },
+    async acknowledge() {}, async temporary() { return 99; }, async edit() {}, async remove() {}, async typing() {},
+    async sendFile() {}, async download() { return Buffer.from(''); },
+    // Approvals need a tap on the tracked host panel; these tests tap message 500, which stands for that panel.
+    panelMessageId() { return 500; },
+  };
+  const calls: AgentRequest[] = [];
+  const agent: Runner = runner ?? { async run(request, emit) { calls.push(request); await emit({ type: 'session', id: 'session-' + calls.length }); return { text: 'Task complete', session: 'session-' + calls.length, cumulativeCost: 0 }; } };
+  const bot = new Controller(config, store, sender, agent, undefined, undefined, undefined, undefined, options.live);
+  bot.updatePollMs = 5; bots.push(bot);
+  const tap = (data: string, messageId = 500) => bot.callback({ id: 'cb-' + data, from: { id: OWNER }, message: { ...message(''), message_id: messageId }, data });
+  return { bot, store, config, dataDir, replies, panels, dismissed, sender, calls, tap };
+}
+const internals = (bot: Controller) => bot as unknown as { persistenceFailed: boolean; conversation?: unknown; upgradeRequests: Map<string, { id: string; repo: string; commit: string; summary: string; files: string[]; expires: number }>;
+  publishBotUpgrade(root: string, directory: string, summary: string): Promise<{ id: string; commit: string }>; resumeAfterApiPause(source: string): Promise<void>; keys: KeyPool };
+
+// ---- Finding 1 / 6 / 11: deploy buttons and /update re-check main HEAD, the live deploy and Render's queue ----
+
+const UPGRADE_ENV = { BOT_UPGRADE_GITHUB_TOKEN: 'gh-upgrade-test', BOT_UPGRADE_RENDER_API_KEY: 'render-upgrade-test', BOT_UPGRADE_RENDER_SERVICE_ID: 'srv-test' };
+const LIVE = 'a'.repeat(40), NEW = 'b'.repeat(40), NEWER = 'c'.repeat(40);
+
+/** A fake GitHub + Render behind the upgrade client (the mocked fetch). */
+function fakeServices() {
+  const state = { head: NEW, live: { id: 'dep-live', commit: LIVE, status: 'live' }, others: [] as { id: string; commit: string; status: string }[], compare: 'ahead', deployStatus: 'build_failed', calls: [] as string[] };
+  const http: Http = async (url, init) => {
+    const route = `${init.method} ${url.replace(/^https:\/\/api\.(github|render)\.com/, '')}`; state.calls.push(route);
+    assert.ok(init.signal, 'every GitHub/Render call has a timeout signal');
+    const reply = (data: unknown, status = 200) => ({ ok: status < 300, status, json: async () => data });
+    if (route === `GET /repos/${UPGRADE_REPOSITORY}/commits/main`) return reply({ sha: state.head });
+    if (route.startsWith(`GET /repos/${UPGRADE_REPOSITORY}/compare/`)) return reply({ status: state.compare, commits: [{ commit: { message: 'Upgrade' } }] });
+    if (route === 'GET /v1/services/srv-test/deploys?limit=20') return reply([...state.others, state.live].map(d => ({ deploy: { id: d.id, status: d.status, commit: { id: d.commit } } })));
+    if (route === 'POST /v1/services/srv-test/deploys') { const body = JSON.parse(init.body!); return reply({ id: 'dep-new', status: 'created', commit: { id: body.commitId } }, 201); }
+    const watched = /^GET \/v1\/services\/srv-test\/deploys\/(dep-[a-z]+)$/.exec(route);
+    if (watched) return reply({ id: watched[1], status: state.deployStatus, commit: { id: state.head } });
+    if (route === 'POST /v1/services/srv-test/rollback') { const body = JSON.parse(init.body!); state.calls.push('rollback-to ' + body.deployId); return reply({ id: 'dep-rollback', status: 'created', commit: { id: LIVE } }, 201); }
+    return reply({ message: 'unexpected ' + route }, 599);
+  };
+  return { state, http };
+}
+function seedUpgrade(bot: Controller, commit = NEW, id = 'aaaa1111') {
+  internals(bot).upgradeRequests.set(id, { id, repo: '/tmp/x', commit, summary: 'Test upgrade', files: ['src/a.ts'], expires: Date.now() + 60_000 });
+  return id;
+}
+const deployPosts = (calls: string[]) => calls.filter(c => c === 'POST /v1/services/srv-test/deploys').length;
+
+test('finding 1: an old Deploy button is refused unless its commit is main HEAD, newer than live, and Render is idle', async () => {
+  for (const [label, change, expected] of [
+    ['stale commit (main moved on)', (s: ReturnType<typeof fakeServices>['state']) => { s.head = NEWER; }, /for bbbbbbb, but main is now at ccccccc\. Nothing was deployed/],
+    ['already live', (s: ReturnType<typeof fakeServices>['state']) => { s.live.commit = NEW; }, /bbbbbbb is already live\. Nothing was deployed/],
+    ['older than live (behind)', (s: ReturnType<typeof fakeServices>['state']) => { s.compare = 'behind'; }, /older than the live version aaaaaaa, so it is not an update/],
+    ['diverged from live', (s: ReturnType<typeof fakeServices>['state']) => { s.compare = 'diverged'; }, /diverged from the live version aaaaaaa/],
+    ['a deploy is still building', (s: ReturnType<typeof fakeServices>['state']) => { s.others = [{ id: 'dep-busy', commit: NEWER, status: 'build_in_progress' }]; }, /still working on another deploy \(ccccccc: build in progress\)/],
+    ['a deploy is in pre-deploy', (s: ReturnType<typeof fakeServices>['state']) => { s.others = [{ id: 'dep-busy', commit: NEWER, status: 'pre_deploy_in_progress' }]; }, /pre deploy in progress/],
+    ['an update is in progress', (s: ReturnType<typeof fakeServices>['state']) => { s.others = [{ id: 'dep-busy', commit: NEWER, status: 'update_in_progress' }]; }, /update in progress/],
+  ] as const) {
+    const { bot, store, replies, tap } = await setup(undefined, { env: UPGRADE_ENV });
+    const services = fakeServices(); change(services.state); bot.upgradeHttp = services.http;
+    const id = seedUpgrade(bot);
+    await tap('upgradeconfirm ' + id); await bot.pendingDeployWork;
+    assert.equal(deployPosts(services.state.calls), 0, label + ': nothing deployed');
+    assert.match(replies.at(-1)!, expected, label);
+    assert.equal(store.data.update, undefined, label + ': no update recorded');
+  }
+});
+
+test('finding 1: a Render error at confirm keeps the button usable; an unconfigured upgrade path deploys nothing', async () => {
+  const { bot, replies, tap } = await setup(undefined, { env: UPGRADE_ENV });
+  const services = fakeServices(); let down = true;
+  bot.upgradeHttp = async (url, init) => { if (down) throw new Error('offline'); return services.http(url, init); };
+  const id = seedUpgrade(bot);
+  await tap('upgradeconfirm ' + id); await bot.pendingDeployWork;
+  assert.match(replies.at(-1)!, /Upgrade not deployed\. (GitHub|Render) could not be reached/);
+  down = false; await tap('upgradeconfirm ' + id); await bot.pendingDeployWork;
+  assert.equal(deployPosts(services.state.calls), 1, 'the same button works once the services answer');
+  const plain = await setup();
+  await plain.tap('upgradeconfirm ' + seedUpgrade(plain.bot)); assert.match(plain.replies.at(-1)!, /not configured/);
+});
+
+test('finding 1/6: a confirmed Deploy records the update, watches the build, and /de_update rolls back to the version that was live', async () => {
+  const { bot, store, replies, panels, tap, dismissed } = await setup(undefined, { env: UPGRADE_ENV });
+  const services = fakeServices(); bot.upgradeHttp = services.http; bot.updatePollMs = 5;
+  const id = seedUpgrade(bot);
+  await tap('upgradeconfirm ' + id); await bot.pendingDeployWork;
+  assert.equal(deployPosts(services.state.calls), 1);
+  assert.deepEqual({ ...store.data.update, startedAt: undefined }, { previousDeployId: 'dep-live', previousCommit: LIVE, targetCommit: NEW, deployId: 'dep-new', startedAt: undefined });
+  assert.ok(dismissed.includes('upgrade-' + id)); assert.equal(internals(bot).upgradeRequests.size, 0);
+  assert.match(replies.join('\n'), /Deploy started for bbbbbbb.*\/de_update goes back to aaaaaaa/s);
+  await until(() => replies.some(r => /Update failed \(build failed\)/.test(r)), 'the build is watched and its failure reported');
+  assert.equal(store.data.update!.result, 'build_failed');
+  await tap('upgradeconfirm ' + id); assert.match(replies.at(-1)!, /expired or was replaced/, 'a used button cannot deploy again');
+  assert.equal(deployPosts(services.state.calls), 1);
+  // Finding 6: /de_update now targets the deploy that was live before the button deploy (not an older /update).
+  await bot.handle(message('/de_update')); assert.match(panels.at(-1)!.text, /Roll back to aaaaaaa/);
+  const token = panels.at(-1)!.buttons.flat().find(b => b.callback_data.startsWith('deupdateok '))!.callback_data.split(' ')[1];
+  await tap('deupdateok ' + token);
+  assert.ok(services.state.calls.includes('rollback-to dep-live')); assert.equal(store.data.update!.rollbackDeployId, 'dep-rollback');
+  // The new version reports itself once it starts.
+  store.data.update = { previousDeployId: 'dep-live', previousCommit: LIVE, targetCommit: NEW, deployId: 'dep-new', startedAt: new Date().toISOString() };
+  await bot.reportUpdate(NEW, undefined); assert.match(replies.at(-1)!, /Update live: bbbbbbb \(was aaaaaaa\)/);
+});
+
+test('finding 1: while a task runs, the first Deploy tap only warns and a second tap deploys', async () => {
+  const release = gate(), started = gate();
+  const { bot, replies, tap } = await setup({ async run(_r, emit, abort) { await emit({ type: 'session', id: 's' }); started.open(); await waitOr(release.promise, abort.signal); return { text: 'done', session: 's', cumulativeCost: 0 }; } }, { env: UPGRADE_ENV });
+  const services = fakeServices(); bot.upgradeHttp = services.http;
+  await bot.handle(message('long task')); await started.promise;
+  const id = seedUpgrade(bot);
+  await tap('upgradeconfirm ' + id); await bot.pendingDeployWork;
+  assert.match(replies.at(-1)!, /A task is still running\. Deploying restarts the bot.*Tap Deploy upgrade again/s);
+  assert.equal(services.state.calls.length, 0, 'the first tap does not even contact Render');
+  await tap('upgradeconfirm ' + id); await bot.pendingDeployWork;
+  assert.equal(deployPosts(services.state.calls), 1);
+  release.open(); await bot.idle();
+});
+
+test('finding 1: publishing a newer upgrade dismisses and disables every older Deploy button', async () => {
+  const { bot, replies, panels, dismissed, tap } = await setup(undefined, { env: UPGRADE_ENV });
+  const root = await bot.projects.workspace('default');
+  const bare = path.join(await mkdtemp(path.join(tmpdir(), 'tg-review-bare-')), 'bot.git');
+  await git('git', ['init', '-q', '--bare', bare]);
+  const clone = path.join(root, 'clone'); await mkdir(path.join(clone, 'src'), { recursive: true });
+  const run = (...args: string[]) => git('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: clone });
+  await run('init', '-q', '-b', 'main'); await writeFile(path.join(clone, 'README.md'), 'bot');
+  for (const dir of ['tests', 'docs']) { await mkdir(path.join(clone, dir)); await writeFile(path.join(clone, dir, 'keep.md'), dir); }
+  await run('add', '.'); await run('commit', '-qm', 'base');
+  await run('remote', 'add', 'origin', `https://github.com/${UPGRADE_REPOSITORY}.git`);
+  // Offline: git rewrites the official URL to the local bare repository; the remote check still sees the official URL.
+  await run('config', `url.${bare}.insteadOf`, `https://github.com/${UPGRADE_REPOSITORY}.git`);
+  await run('push', '-q', 'origin', 'HEAD:main');
+  await writeFile(path.join(clone, 'src', 'a.ts'), 'export const a = 1;\n');
+  const first = await internals(bot).publishBotUpgrade(root, 'clone', 'First upgrade');
+  assert.equal(panels.at(-1)!.scope, 'upgrade-' + first.id);
+  await writeFile(path.join(clone, 'src', 'a.ts'), 'export const a = 2;\n');
+  const second = await internals(bot).publishBotUpgrade(root, 'clone', 'Second upgrade');
+  assert.ok(dismissed.includes('upgrade-' + first.id), 'the older panel is removed');
+  assert.deepEqual([...internals(bot).upgradeRequests.keys()], [second.id]);
+  const services = fakeServices(); services.state.head = second.commit; bot.upgradeHttp = services.http;
+  await tap('upgradeconfirm ' + first.id); assert.match(replies.at(-1)!, /expired or was replaced by a newer upgrade/);
+  assert.equal(services.state.calls.length, 0);
+  await tap('upgradeconfirm ' + second.id); await bot.pendingDeployWork;
+  assert.equal(deployPosts(services.state.calls), 1);
+});
+
+function fakeUpdates(over: Partial<Updates> = {}) {
+  const done: string[] = [];
+  const updates: Updates = { liveDeploy: async () => ({ id: 'dep-live', commit: LIVE, status: 'live' }), mainCommit: async () => NEW, pendingDeploy: async () => undefined,
+    compare: async () => ({ status: 'ahead', titles: ['Upgrade'] }), changes: async () => ['Upgrade'],
+    backup: async commit => { done.push('backup ' + commit.slice(0, 1)); return 'snap'; }, deploy: async commit => { done.push('deploy ' + commit.slice(0, 1)); return 'dep-new'; },
+    deployStatus: async id => ({ id, commit: NEW, status: 'live' }), rollback: async () => 'dep-rollback', ...over };
+  return { updates, done };
+}
+
+test('finding 1: /update refuses an older or diverged main, and its confirm re-checks main HEAD before any backup', async () => {
+  const { bot, replies, panels, tap } = await setup();
+  const { updates, done } = fakeUpdates(); bot.updates = updates;
+  updates.compare = async () => ({ status: 'behind', titles: [] });
+  await bot.handle(message('/update')); assert.match(replies.at(-1)!, /older than the live version.*nothing newer to deploy/);
+  updates.compare = async () => ({ status: 'diverged', titles: ['Side'] });
+  await bot.handle(message('/update')); assert.match(replies.at(-1)!, /diverged from the live version/);
+  updates.pendingDeploy = async () => ({ id: 'dep-x', commit: NEW, status: 'build_in_progress' });
+  await bot.handle(message('/update')); assert.match(replies.at(-1)!, /still working on a deploy/);
+  assert.equal(panels.length, 0, 'no confirm button for a non-update');
+  updates.pendingDeploy = async () => undefined; updates.compare = async () => ({ status: 'ahead', titles: ['Upgrade'] });
+  await bot.handle(message('/update')); const token = panels.at(-1)!.buttons.flat().find(b => b.callback_data.startsWith('updateok '))!.callback_data.split(' ')[1];
+  updates.mainCommit = async () => NEWER; // someone pushed after the panel was shown
+  await tap('updateok ' + token); await bot.pendingDeployWork;
+  assert.deepEqual(done, [], 'no backup, no deploy'); assert.match(replies.at(-1)!, /Update not started\. This confirmation is for bbbbbbb, but main is now at ccccccc/);
+});
+
+test('finding 11: /update backup and deploy run beside the update loop and report when done', async () => {
+  const slow = gate();
+  const { bot, replies, panels, tap } = await setup();
+  const { updates, done } = fakeUpdates({ backup: async () => { await slow.promise; return 'snap'; } }); bot.updates = updates; bot.updatePollMs = 5;
+  await bot.handle(message('/update'));
+  const token = panels.at(-1)!.buttons.flat().find(b => b.callback_data.startsWith('updateok '))!.callback_data.split(' ')[1];
+  await tap('updateok ' + token);
+  assert.match(replies.at(-1)!, /Checking that this is still the newest version, then backing up/, 'the tap returns while the backup is still running');
+  assert.ok(bot.pendingDeployWork, 'the work is tracked');
+  await bot.handle(message('/update')); assert.match(replies.at(-1)!, /already being checked or started/, 'no second update meanwhile');
+  await bot.handle(message('/status')); assert.match(replies.at(-1)!, /State: idle/, 'other commands keep working meanwhile');
+  slow.open(); await bot.pendingDeployWork;
+  assert.deepEqual(done, ['deploy b']); assert.match(replies.join('\n'), /Deploy started for bbbbbbb/);
+  assert.equal(bot.pendingDeployWork, undefined);
+});
+
+test('finding 1: the update client reads compare status, and changes() never lists an older or diverged main as an update', async () => {
+  const { UpdateClient } = await import('../src/updater.js');
+  const statusFor: Record<string, string> = { [`${LIVE}...${NEW}`]: 'ahead', [`${NEW}...${LIVE}`]: 'behind', [`${LIVE}...${NEWER}`]: 'diverged' };
+  const http: Http = async (url, init) => {
+    assert.ok(init.signal);
+    const compare = /\/compare\/(.+)$/.exec(url)?.[1];
+    if (compare) return { ok: true, status: 200, json: async () => ({ status: statusFor[compare], commits: [{ commit: { message: 'Change\nbody' } }] }) };
+    if (url.endsWith('/deploys?limit=20')) return { ok: true, status: 200, json: async () => [{ deploy: { id: 'd2', status: 'update_in_progress', commit: { id: NEW } } }, { deploy: { id: 'd1', status: 'live', commit: { id: LIVE } } }] };
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const client = new UpdateClient({ renderKey: 'r', serviceId: 'srv-abc', githubToken: 'g', sourceRepo: 'o/bot', backupRepo: 'o/bak' }, http);
+  assert.deepEqual(await client.compare(LIVE, NEW), { status: 'ahead', titles: ['Change'] });
+  assert.deepEqual(await client.changes(LIVE, NEW), ['Change']);
+  await assert.rejects(client.changes(NEW, LIVE), (e: unknown) => e instanceof UpdateError && /older than the live version/.test(e.message));
+  await assert.rejects(client.changes(LIVE, NEWER), /diverged/);
+  await assert.rejects(client.compare('', NEW), /commit id is missing/);
+  assert.deepEqual(await client.pendingDeploy(), { id: 'd2', status: 'update_in_progress', commit: NEW });
+  assert.equal((await client.liveDeploy()).id, 'd1');
+});
+
+// ---- Finding 2: a failing output snapshot or internal error never freezes the queue ----
+
+test('finding 2: an output snapshot error at task start does not freeze the queue or pause new tasks', async () => {
+  const { bot, store, replies, calls } = await setup();
+  let fail = true;
+  const real = bot.snapshotArtifacts;
+  bot.snapshotArtifacts = async root => { if (fail) { fail = false; throw Object.assign(new Error('rotating'), { code: 'ENOENT' }); } return real(root); };
+  await bot.handle(message('first')); await bot.idle();
+  await until(() => replies.some(r => /output folder could not be read when this task started/.test(r)), 'the owner hears that files were not sent automatically');
+  assert.equal(store.data.tasks![0].status, 'completed', 'the task still ran');
+  assert.equal(store.data.active, null); assert.equal(internals(bot).conversation, undefined); assert.equal(internals(bot).persistenceFailed, false);
+  await bot.handle(message('second')); await bot.idle();
+  assert.equal(calls.length, 2); assert.equal(store.data.tasks![1].status, 'completed');
+  assert.ok(!replies.some(r => /State storage failed/.test(r)));
+});
+
+test('finding 2: an unexpected internal error marks the task failed and the queue keeps going', async () => {
+  const { bot, store, replies, calls } = await setup();
+  const projects = bot.projects as unknown as { workspace(name: string): Promise<string> };
+  const real = projects.workspace.bind(bot.projects); let fail = 0;
+  await bot.automation.setPaused(true);
+  await bot.automation.enqueue({ kind: 'agent', project: 'default', chatKey: 'draft-a', prompt: 'breaks', interactive: true });
+  await bot.automation.enqueue({ kind: 'agent', project: 'default', chatKey: 'draft-a', prompt: 'runs', interactive: true });
+  projects.workspace = async name => { if (fail++ === 0) throw new TypeError('unexpected'); return real(name); };
+  await bot.automation.setPaused(false); await bot.tick(); await bot.idle();
+  assert.equal(store.data.tasks![0].status, 'failed'); assert.equal(store.data.tasks![0].failureKind, 'sdk_error');
+  assert.equal(store.data.tasks![1].status, 'completed'); assert.equal(calls.length, 1);
+  assert.equal(internals(bot).persistenceFailed, false);
+  assert.ok(replies.some(r => /internal error before it could finish.*retry it from \/queue/.test(r)));
+});
+
+// ---- Finding 3: only real tool calls count as side effects ----
+
+test('finding 3: answer text and read-only tools are not side effects; commands, edits and MCP tools are', () => {
+  assert.equal(sideEffectTool(undefined), false);
+  for (const tool of ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'TodoWrite']) assert.equal(sideEffectTool(tool), false, tool);
+  for (const tool of ['Bash', 'Edit', 'Write', 'Task', 'mcp__workspace__deliver_file', 'mcp__workspace__publish_bot_upgrade']) assert.equal(sideEffectTool(tool), true, tool);
+});
+
+test('finding 3: an overloaded API after a tool call keeps the task failed with Retry and no timed re-run', async () => {
+  let runs = 0;
+  const { bot, store, replies, panels } = await setup({ async run(_r, emit) { runs++; await emit({ type: 'session', id: 's' + runs }); await emit({ type: 'effect', tool: 'mcp__workspace__gmail_send' }); throw new AgentApiError('overloaded', 'busy'); } });
+  await bot.handle(message('send the mail')); await bot.idle();
+  const task = store.data.tasks![0];
+  assert.equal(task.status, 'failed'); assert.equal(store.data.queuePaused, undefined, 'a transient failure does not pause the queue'); assert.equal(store.data.apiRetryAt, undefined);
+  assert.match(replies.join('\n'), /overloaded.*already used tools.*not re-run automatically/s);
+  assert.ok(panels.at(-1)!.buttons.flat().some(b => b.callback_data === 'taskretry ' + task.id));
+  await bot.tick(new Date(Date.now() + 10 * 60_000)); await bot.idle();
+  assert.equal(runs, 1, 'no automatic re-run');
+});
+
+// ---- Finding 4: Retry cannot be replayed ----
+
+test('finding 4: a replayed Retry tap queues one copy only; the copy can be retried, the source cannot', async () => {
+  let runs = 0;
+  const { bot, store, replies, panels, tap } = await setup({ async run(_r, emit) { runs++; await emit({ type: 'session', id: 'r' + runs }); throw new AgentError('Claude stopped (error_during_execution).'); } });
+  await bot.handle(message('flaky job')); await bot.idle();
+  const source = store.data.tasks![0]; assert.equal(source.status, 'failed');
+  await bot.automation.setPaused(true); // keep the copy queued
+  await tap('taskconfirm ' + source.id);
+  await tap('taskconfirm ' + source.id);
+  assert.equal(store.data.tasks!.length, 2, 'the second tap made no second copy');
+  assert.equal(source.retriedAs, store.data.tasks![1].id);
+  assert.match(replies.join('\n'), /already retried as .* \(queued\)\. Nothing new was queued/);
+  await tap('taskretry ' + source.id); assert.match(panels.at(-1)!.text, /already retried as/);
+  await bot.handle(message('/queue'));
+  assert.ok(!panels.at(-1)!.buttons.flat().some(b => b.callback_data === 'taskretry ' + source.id), '/queue hides Retry for a task that has a copy');
+  // The field survives a restart (state schema accepts it).
+  const reopened = await StateStore.open(store.file);
+  assert.equal(reopened.data.tasks![0].retriedAs, store.data.tasks![1].id);
+  await bot.automation.setPaused(false); await bot.tick(); await bot.idle();
+  const copy = store.data.tasks![1]; assert.equal(copy.status, 'failed');
+  await tap('taskconfirm ' + source.id); assert.equal(store.data.tasks!.length, 2); assert.match(replies.at(-1)!, /Retry that copy instead/);
+  await bot.automation.setPaused(true);
+  await tap('taskconfirm ' + copy.id); assert.equal(store.data.tasks!.length, 3, 'the copy itself can be retried once');
+});
+
+// ---- Finding 5: steers are never silently dropped ----
+
+test('finding 5: a steer the task never answered is named when the task fails for a non-API reason', async () => {
+  const { bot, store, replies } = await setup({ async run(request, emit) {
+    await emit({ type: 'session', id: 'steer-fail' });
+    for (let i = 0; i < 400 && !request.steering!.messages.length; i++) await new Promise(r => setTimeout(r, 5));
+    throw new AgentError('Claude stopped (error_during_execution). Check account access or retry with a smaller task; work was not automatically retried.');
+  } });
+  await bot.handle(message('first job'));
+  await until(() => !!internals(bot).conversation, 'task started');
+  await new Promise(r => setTimeout(r, 20));
+  await bot.handle(message('also add the totals row'));
+  await bot.idle();
+  assert.equal(store.data.tasks![0].status, 'failed');
+  const note = replies.find(r => /not handled before it ended/.test(r));
+  assert.ok(note, replies.join(' | ')); assert.match(note, /“also add the totals row”/); assert.match(note, /Retry/);
+});
+
+test('finding 5: the inbox closes as soon as the run settles, so a message during failure handling becomes its own task', async () => {
+  const prompts: string[] = []; const hold = gate(); let holding = false;
+  const { bot, store, sender } = await setup({ async run(request, emit) {
+    prompts.push(request.prompt); await emit({ type: 'session', id: 'close-' + prompts.length });
+    if (prompts.length === 1) throw new AgentError('Claude stopped (error_during_execution).');
+    return { text: 'ok', session: 'close-' + prompts.length, cumulativeCost: 0 };
+  } });
+  sender.sendHook = async text => { if (/Claude stopped/.test(text) && !holding) { holding = true; await hold.promise; } };
+  await bot.handle(message('first'));
+  await until(() => holding, 'failure notice in progress');
+  await bot.handle(message('late message'));
+  assert.equal(store.data.tasks!.at(-1)!.prompt, 'late message', 'queued as a new task, not steered into the ending one');
+  hold.open(); await bot.idle();
+  assert.deepEqual(prompts, ['first', 'late message']);
+});
+
+// ---- Finding 7: one live-steer fork at a time ----
+
+test('finding 7: at most one live reply fork runs; a newer steer aborts the older one', async () => {
+  let running = 0, max = 0, aborted = 0; const asked: string[] = [];
+  const live: QuickResponder = { async reply(request, signal) {
+    asked.push(request.text); running++; max = Math.max(max, running);
+    await new Promise<void>(resolve => { const t = setTimeout(resolve, 150); signal.addEventListener('abort', () => { clearTimeout(t); aborted++; resolve(); }, { once: true }); });
+    running--; return signal.aborted ? null : 'Quick: ' + request.text;
+  } };
+  const done = gate();
+  const { bot, replies } = await setup({ async run(_r, emit, abort) { await emit({ type: 'session', id: 'live-1' }); await waitOr(done.promise, abort.signal); return { text: 'Main answer', session: 'live-1', cumulativeCost: 0 }; } }, { live });
+  await bot.handle(message('long job')); await until(() => !!internals(bot).conversation, 'started');
+  await new Promise(r => setTimeout(r, 20));
+  for (const text of ['one', 'two', 'three']) await bot.handle(message(text));
+  await until(() => replies.includes('Quick: three'), 'the newest steer gets its live reply');
+  assert.equal(max, 1, 'never two forks at once');
+  assert.ok(aborted >= 1, 'older forks were aborted');
+  assert.ok(!replies.includes('Quick: one'), 'an aborted fork sends nothing');
+  done.open(); await bot.idle();
+});
+
+// ---- Finding 8: state.json stays small and is not rewritten without changes ----
+
+test('finding 8: old finished tasks, batches, uploads and expired message ids are pruned; live work never is', () => {
+  const now = Date.parse('2026-11-30T00:00:00Z'), day = 24 * 60 * 60_000;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const task = (id: string, status: Task['status'], at: number, extra: Partial<Task> = {}): Task => ({ id, kind: 'agent', project: 'default', chatKey: 'c', prompt: 'p', status, createdAt: iso(at), finishedAt: status === 'queued' || status === 'running' ? undefined : iso(at), ...extra });
+  const data = { version: 1, offset: 0, project: 'default', sessions: {}, active: { id: 'run-1', project: 'default', startedAt: iso(now) }, lastJob: null,
+    tasks: [task('old-queued', 'queued', now - 90 * day), task('saved-api', 'queued', now - 60 * day, { apiRetry: { kind: 'billing_error', attempts: 1, savedAt: iso(now - 60 * day) } }), task('run-1', 'running', now - 40 * day), task('old-done', 'completed', now - 31 * day),
+      ...Array.from({ length: 450 }, (_, i) => task('done-' + i, i % 2 ? 'completed' : 'failed', now - day + i))],
+    batches: [{ id: 'collect', project: 'default', chatKey: 'c', uploadIds: ['u-keep'], status: 'collecting', updatedAt: iso(now - 60 * day) }, { id: 'old-batch', project: 'default', chatKey: 'c', uploadIds: ['u-old'], status: 'queued', updatedAt: iso(now - 40 * day) }, { id: 'new-batch', project: 'default', chatKey: 'c', uploadIds: ['u-new'], status: 'discarded', updatedAt: iso(now - day) }],
+    uploads: [{ id: 'u-keep', project: 'default', chatKey: 'c', path: 'uploads/a', name: 'a', photo: false, receivedAt: iso(now - 60 * day), batchId: 'collect' }, { id: 'u-old', project: 'default', chatKey: 'c', path: 'uploads/b', name: 'b', photo: false, receivedAt: iso(now - 40 * day), batchId: 'old-batch' }, { id: 'u-new', project: 'default', chatKey: 'c', path: 'uploads/c', name: 'c', photo: false, receivedAt: iso(now - day), batchId: 'new-batch' }],
+    visibleMessageIds: [10, 20, 30, 40, 50], undeletableMessageIds: [15, 45],
+  } as unknown as State;
+  noteMessageId(data, 25, now - 3 * day); noteMessageId(data, 26, now - 3 * day + 60_000); noteMessageId(data, 35, now - 2 * day - 60_000); noteMessageId(data, 42, now - day);
+  assert.deepEqual(data.messageIdMarks!.map(m => m.id), [25, 35, 42], 'at most one checkpoint per hour');
+  assert.equal(pruneState(data, now), true);
+  const ids = data.tasks!.map(t => t.id);
+  for (const kept of ['old-queued', 'saved-api', 'run-1']) assert.ok(ids.includes(kept), kept);
+  assert.ok(!ids.includes('old-done'), 'finished over 30 days ago');
+  assert.equal(data.tasks!.filter(t => t.id.startsWith('done-')).length, STATE_LIMITS.tasks, 'newest 400 finished');
+  assert.ok(ids.includes('done-449') && !ids.includes('done-0'));
+  assert.deepEqual(data.batches!.map(b => b.id), ['collect', 'new-batch']);
+  assert.deepEqual(data.uploads!.map(u => u.id), ['u-keep', 'u-new']);
+  assert.deepEqual(data.visibleMessageIds, [40, 50], 'ids up to the newest checkpoint older than 48 h are gone');
+  assert.deepEqual(data.undeletableMessageIds, [45]);
+  assert.deepEqual(data.messageIdMarks!.map(m => m.id), [35, 42]);
+  assert.equal(pruneState(data, now), false, 'nothing left to prune');
+});
+
+test('finding 8: state is saved compactly, old pretty-printed files load, unchanged state and heartbeat-only changes are not rewritten', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tg-review-state-')); const file = path.join(dir, 'state.json');
+  await writeFile(file, JSON.stringify({ version: 1, offset: 7, project: 'default', sessions: {}, active: null, lastJob: null, tasks: [] }, null, 2));
+  const store = await StateStore.open(file);
+  assert.equal(store.data.offset, 7, 'an old pretty-printed state loads');
+  assert.doesNotMatch(await readFile(file, 'utf8'), /\n/, 'written without indentation');
+  let writes = 0; const real = store.data;
+  const count = async () => { const before = await readFile(file, 'utf8'); await store.save(); if ((await readFile(file, 'utf8')) !== before) writes++; };
+  await count(); assert.equal(writes, 0, 'unchanged state is not rewritten');
+  real.health = { ...real.health, telegramAt: new Date().toISOString() }; await count(); assert.equal(writes, 1, 'the first heartbeat is written');
+  real.health.telegramAt = new Date(Date.now() + 1000).toISOString(); await count(); assert.equal(writes, 1, 'a heartbeat-only change waits');
+  real.offset = 8; await count(); assert.equal(writes, 2, 'a real change is written at once');
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).health.telegramAt, real.health.telegramAt, 'and carries the newest heartbeat');
+  store.heartbeatWriteMs = 0; real.health.telegramAt = new Date(Date.now() + 2000).toISOString(); await count(); assert.equal(writes, 3, 'after the interval the heartbeat is written');
+  assert.equal((await StateStore.open(file)).data.offset, 8);
+});
+
+test('finding 8: the controller records message-id checkpoints and prunes on its hourly tick', async () => {
+  const { bot, store } = await setup();
+  const day = 24 * 60 * 60_000;
+  await bot.handle({ ...message('/help', 100), date: Math.floor((Date.now() - 3 * day) / 1000) });
+  assert.deepEqual(store.data.messageIdMarks?.map(m => m.id), [100]);
+  store.data.visibleMessageIds = [50, 100, 101];
+  for (let i = 0; i < 405; i++) store.data.tasks!.push({ id: 'f' + i, kind: 'agent', project: 'default', chatKey: 'c', prompt: 'p', status: 'completed', createdAt: new Date().toISOString(), finishedAt: new Date().toISOString() });
+  await bot.tick();
+  assert.deepEqual(store.data.visibleMessageIds, [101]);
+  assert.equal(store.data.tasks!.length, 400);
+  const saved = JSON.parse(await readFile(store.file, 'utf8')); assert.equal(saved.tasks.length, 400);
+});
+
+// ---- Finding 9: session purge scan is linear and skipped when nothing is due ----
+
+test('finding 9: purgeExpired skips grouping when no deadline passed and groups with one id map', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tg-review-sessions-'));
+  const store = await StateStore.open(path.join(dir, 'state.json'));
+  const catalog = new SessionCatalog(store, new ChatArchive(path.join(dir, 'chats'), []), []);
+  const later = new Date(Date.now() + 60_000).toISOString();
+  store.data.conversations = Array.from({ length: 60 }, (_, i) => ({ id: 'c' + i, project: 'default', updatedAt: new Date(Date.now() - i).toISOString(), ...(i < 2 ? { trashedAt: new Date().toISOString(), purgeAt: later } : {}) }));
+  store.data.bindings = Object.assign(Object.create(null), { c1: 'c0' });
+  let maps = 0; const list = store.data.conversations;
+  store.data.conversations = new Proxy(list, { get(target, key, receiver) { if (key === 'map') maps++; return Reflect.get(target, key, receiver); } });
+  const grouped = catalog as unknown as { trashList(all?: boolean): unknown[] };
+  const realTrash = grouped.trashList.bind(catalog); let scans = 0;
+  grouped.trashList = (all?: boolean) => { scans++; return realTrash(all); };
+  assert.equal(await catalog.purgeExpired(new Date()), 0); assert.equal(scans, 0, 'no due deadline: no scan');
+  maps = 0; assert.equal(realTrash(true).length, 1); assert.ok(maps <= 2, `one id map per grouping, not one per conversation (${maps})`);
+  assert.equal(await catalog.purgeExpired(new Date(Date.now() + 120_000)), 1); assert.equal(scans, 1);
+  assert.ok(!store.data.conversations!.some(c => c.id === 'c0' || c.id === 'c1'), 'both versions purged');
+});
+
+// ---- Finding 10: task panels never edit the message of a button being handled ----
+
+test('finding 10: a plan panel posted while a button press is handled is a new message; the pressed panel is edited', async () => {
+  const proceed = gate(), helpShown = gate(), releaseHelp = gate();
+  let decision: unknown;
+  const { bot, panels, sender, tap } = await setup({ async run(request, emit, abort) {
+    await emit({ type: 'session', id: 'plan-1' }); await waitOr(proceed.promise, abort.signal);
+    decision = await request.planApproval!('Step 1', abort.signal);
+    return { text: 'Planned', session: 'plan-1', cumulativeCost: 0 };
+  } });
+  sender.panelHook = async text => { if (/^Your Claude assistant/.test(text)) { helpShown.open(); await releaseHelp.promise; } };
+  await bot.handle(message('/plan make a sheet'));
+  await until(() => !!internals(bot).conversation, 'started');
+  const pressing = tap('help', 70);
+  await helpShown.promise; proceed.open();
+  await until(() => panels.some(p => /Approve this plan/.test(p.text)), 'plan panel shown');
+  releaseHelp.open(); await pressing;
+  assert.equal(panels.find(p => /Approve this plan/.test(p.text))!.editId, undefined, 'the plan panel never replaces the pressed message');
+  assert.equal(panels.find(p => /^Your Claude assistant/.test(p.text))!.editId, 70, 'the pressed panel is still edited in place');
+  const token = panels.find(p => /Approve this plan/.test(p.text))!.buttons.flat().find(b => b.callback_data.startsWith('planok '))!.callback_data.split(' ')[1];
+  await tap('planok ' + token); await bot.idle();
+  assert.deepEqual(decision, { approved: true });
+});
+
+// ---- Finding 12: one "API works again" notice ----
+
+test('finding 12: a key check and the retry timer resuming together give one notice and one re-run', async () => {
+  const prompts: string[] = [];
+  const { bot, store, replies } = await setup({ async run(r, emit) { prompts.push(r.prompt); await emit({ type: 'session', id: 'x' + prompts.length }); return { text: 'ok', session: 'x' + prompts.length, cumulativeCost: 0 }; } });
+  await bot.automation.enqueue({ kind: 'agent', project: 'default', chatKey: 'c', prompt: 'saved job', interactive: true, apiRetry: { kind: 'overloaded', attempts: 1, savedAt: new Date().toISOString() } });
+  await bot.automation.setPaused(true, 'api:overloaded', new Date(Date.now() - 1000).toISOString());
+  const resume = internals(bot).resumeAfterApiPause.bind(bot);
+  await Promise.all([resume('check'), resume('check'), bot.tick()]); await bot.idle();
+  assert.equal(replies.filter(r => /Claude API works again|Retrying your saved task/.test(r)).length, 1, replies.join(' | '));
+  assert.equal(prompts.length, 1); assert.equal(store.data.queuePaused, false);
+});
+
+// ---- Finding 13: key checks use the configured model; an unknown model is not a key failure ----
+
+test('finding 13: key checks probe the configured model, and a model 404 means the key itself works', async () => {
+  const bodies: { model: string }[] = [];
+  const fetcher = (async (_url: unknown, init: RequestInit) => { bodies.push(JSON.parse(init.body as string)); return new Response(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'model: claude-opus-5-5' } }), { status: 404 }); }) as typeof fetch;
+  assert.deepEqual(await messageProbe(undefined, fetcher)('sk-ant-private', new AbortController().signal, 'claude-opus-5-5'), { ok: true });
+  assert.equal(bodies[0].model, 'claude-opus-5-5');
+  const dir = await mkdtemp(path.join(tmpdir(), 'tg-review-keys-'));
+  const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'sk-ant-one', CLAUDE_MODEL: 'sonnet', DATA_DIR: dir });
+  const store = await StateStore.open(path.join(dir, 'state.json')); const models: (string | undefined)[] = [];
+  const pool = new KeyPool(config, store, async (_key, _signal, model) => { models.push(model); return { ok: true }; });
+  await pool.initialize(); await pool.checkDue();
+  assert.deepEqual(models, [config.model]); assert.match(config.model, /^claude-sonnet-/);
+  assert.equal(pool.list()[0].status, 'healthy');
+});
+
+// ---- Finding 14: one skip notice per streak, in India time ----
+
+test('finding 14: overlapping schedule runs give one notice per skip streak, with IST times', async () => {
+  const { bot, store, replies } = await setup();
+  await bot.automation.setPaused(true, 'api:billing_error');
+  const start = new Date('2026-11-01T00:00:00Z');
+  const s = await bot.automation.createSchedule({ name: 'Hourly', kind: 'reminder', prompt: 'ping', project: 'default', intervalMinutes: 60 }, start);
+  await bot.automation.tick(new Date('2026-11-01T01:00:01Z'));
+  for (let h = 2; h <= 6; h++) await bot.automation.tick(new Date(`2026-11-01T0${h}:00:02Z`));
+  assert.equal(s.skippedRuns, 5);
+  const notices = replies.filter(r => /skipped its run/.test(r));
+  assert.equal(notices.length, 1, 'one notice for the whole pause');
+  assert.match(notices[0], /at 1\/11\/2026, 07:30:01 IST because the previous run is still queued or running\. Further skips are not announced/);
+  assert.doesNotMatch(notices[0], /Z\b|UTC/);
+  // The queued run finishes; the next overlap starts a new streak with one new notice.
+  const queued = store.data.tasks!.find(t => t.scheduleId === s.id)!; await bot.automation.finish(queued.id, 'completed');
+  await bot.automation.tick(new Date('2026-11-01T07:00:03Z'));
+  await bot.automation.tick(new Date('2026-11-01T08:00:04Z')); await bot.automation.tick(new Date('2026-11-01T09:00:05Z'));
+  assert.equal(replies.filter(r => /skipped its run/.test(r)).length, 2);
+  assert.equal(istTime('2026-11-01T01:00:00Z'), '1/11/2026, 06:30:00 IST');
+  assert.equal(istTime('2026-11-01T01:00:00Z', true), '01 Nov 2026, 06:30 IST');
+});
+
+test('finding 14: the saved-chats list shows India time instead of UTC', async () => {
+  const { bot, store, panels } = await setup();
+  store.data.conversations!.push({ id: 'chat-1', project: 'default', updatedAt: '2026-11-30T10:00:00.000Z', title: 'Bills' });
+  await bot.handle(message('/session'));
+  assert.match(panels.at(-1)!.text, /30 Nov 2026, 15:30 IST/); assert.doesNotMatch(panels.at(-1)!.text, /UTC/);
+});
+
+test('finding 10: a task started from a button (Retry) posts its own panels as new messages', async () => {
+  let runs = 0;
+  const { bot, panels, tap } = await setup({ async run(request, emit, abort) {
+    runs++; await emit({ type: 'session', id: 'retry-plan-' + runs });
+    if (runs === 1) throw new AgentError('Claude stopped (error_during_execution).');
+    await request.planApproval!('Step 1', abort.signal);
+    return { text: 'Planned', session: 'retry-plan-' + runs, cumulativeCost: 0 };
+  } });
+  await bot.handle(message('plan the sheet')); await bot.idle();
+  const failed = bot.automation.taskView().tasks[0]!;
+  await tap('taskconfirm ' + failed.id, 500);
+  await until(() => panels.some(p => /Approve this plan/.test(p.text)), 'plan panel of the retried task');
+  assert.equal(panels.find(p => /Approve this plan/.test(p.text))!.editId, undefined);
+  assert.ok(panels.some(p => /^Tasks ·/.test(p.text) && p.editId === 500), 'the queue view answering the tap edits the pressed message');
+  const token = panels.find(p => /Approve this plan/.test(p.text))!.buttons.flat().find(b => b.callback_data.startsWith('planok '))!.callback_data.split(' ')[1];
+  await tap('planok ' + token); await bot.idle();
+});
+}

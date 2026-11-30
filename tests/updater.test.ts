@@ -20,7 +20,9 @@ function fake(broken: string[] = []) {
     if (route === 'GET /v1/services/srv-abc123/deploys/dep-2') return reply({ id: 'dep-2', status: 'live', commit: { id: next } });
     if (route === 'POST /v1/services/srv-abc123/rollback') return reply({ id: 'dep-3', status: 'created', commit: { id: live } }, 201);
     if (route === 'GET /repos/owner/bot/commits/main') return reply({ sha: next });
-    if (route === `GET /repos/owner/bot/compare/${live}...${next}`) return reply({ commits: [{ commit: { message: 'Fix the hang\n\nlong body' } }, { commit: { message: 'Add /plan' } }] });
+    if (route === `GET /repos/owner/bot/compare/${live}...${next}`) return reply({ status: 'ahead', commits: [{ commit: { message: 'Fix the hang\n\nlong body' } }, { commit: { message: 'Add /plan' } }] });
+    if (route === `GET /repos/owner/bot/compare/${next}...${live}`) return reply({ status: 'behind', commits: [] });
+    if (route === `GET /repos/owner/bot/compare/${live}...${'c'.repeat(40)}`) return reply({ status: 'diverged', commits: [{ commit: { message: 'Side branch' } }] });
     if (route === `GET /repos/owner/bot/git/commits/${live}`) return reply({ tree: { sha: 'tree-live' } });
     if (route === 'GET /repos/owner/bot/git/trees/tree-live?recursive=1') return reply({ truncated: false, tree: [{ path: 'src', mode: '040000', type: 'tree', sha: 'dir' }, { path: 'src/a.ts', mode: '100644', type: 'blob', sha: 'blob-a' }, { path: 'run.sh', mode: '100755', type: 'blob', sha: 'blob-b' }] });
     if (route.startsWith('GET /repos/owner/bot/git/blobs/')) return reply({ content: Buffer.from(url.slice(-6)).toString('base64') + '\n', encoding: 'base64' });

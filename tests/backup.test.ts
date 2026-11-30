@@ -108,3 +108,34 @@ test('topic and legacy memory round-trip beyond previous caps and old backups re
   const encrypted = Buffer.concat([cipher.update(gzipSync(JSON.stringify(old))), cipher.final()]);
   await target.backups.restore(Buffer.concat([Buffer.from('CTAB1'), iv, cipher.getAuthTag(), encrypted])); assert.match(await target.memory.read(), /Old backup fact/);
 });
+
+test('R2-2: /backup files skips and lists credential files and credential-bearing files instead of aborting the export', async () => {
+  const source = await setup(); const root = path.join(source.dir, 'workspaces', 'default');
+  const put = async (file: string, text: string) => { await mkdir(path.dirname(path.join(root, file)), { recursive: true }); await writeFile(path.join(root, file), text); };
+  await put('report.csv', 'a,b'); await put('docs/notes.md', 'plain notes');
+  await put('.env', 'MY_KEY=private-secret'); await put('.env.local', 'X=1'); await put('.ssh/id_ed25519', 'k'); await put('.secrets/a.txt', 'x');
+  await put('token.json', '{}'); await put('google/client_secret_9.json', '{}'); await put('kaggle.json', '{}'); await put('server.pem', 'x');
+  await put('bot/google/token.json', '{}'); await put('keys/deploy_key.txt', '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n');
+  await put('config/app.txt', 'configured private-secret inside'); await put('oauth.txt', 'refresh 1//0' + 'a'.repeat(40));
+  const { bytes, skipped } = await source.backups.exportReport(true);
+  const decoded = source.backups.decode(bytes);
+  assert.deepEqual(decoded.files.map(f => f.path).sort(), ['docs/notes.md', 'report.csv']);
+  assert.deepEqual(skipped.filter(s => s.reason === 'credential file').map(s => s.path).sort(), ['.env', '.env.local', '.secrets/', '.ssh/', 'bot/google/', 'google/client_secret_9.json', 'kaggle.json', 'server.pem', 'token.json']);
+  assert.deepEqual(skipped.filter(s => s.reason === 'contains a key or token').map(s => s.path).sort(), ['config/app.txt', 'keys/deploy_key.txt', 'oauth.txt']);
+  assert.ok(!bytes.includes(Buffer.from('private-secret')));
+  // Saved chats/schedules with a configured credential still fail closed (not project files).
+  await new Automation(source.store).createSchedule({ name: 'Secret task', kind: 'agent', project: 'default', prompt: 'private-secret', intervalMinutes: 5 });
+  await assert.rejects(source.backups.export(true), /credential/);
+});
+
+test('R2-6: the export stops while loading chats once the running total passes the size limit', async () => {
+  const source = await setup(); const now = new Date().toISOString();
+  for (let i = 0; i < 6; i++) { source.store.data.conversations!.push({ id: 'chat-' + i, project: 'default', updatedAt: now }); await source.chats.append('chat-' + i, { role: 'user', text: 'x'.repeat(4000) }); }
+  let loaded = 0; const snapshot = source.chats.snapshot.bind(source.chats);
+  source.chats.snapshot = async (id: string) => { loaded++; return snapshot(id); };
+  source.backups.limitBytes = 4096 + 3 * 4100;
+  await assert.rejects(source.backups.export(), /stopped early: saved chats \(3 of 6 loaded\) pass the 64 MB/);
+  assert.equal(loaded, 3, 'the remaining chats were never loaded');
+  source.backups.limitBytes = 64_000_000; loaded = 0;
+  assert.equal(source.backups.decode(await source.backups.export()).chats.length, 6); assert.equal(loaded, 6);
+});

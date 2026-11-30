@@ -154,6 +154,7 @@ test('YouTube playlists: private ones are created directly; public/unlisted and 
   const { service, calls, panels, says } = await connected(t, [
     [/youtube\/v3\/playlists\?part=snippet,status$/, call => json({ id: 'PLnew' + JSON.parse(call.body.toString()).status.privacyStatus, snippet: JSON.parse(call.body.toString()).snippet })],
     [/youtube\/v3\/playlists\?part=snippet%2CcontentDetails%2Cstatus&mine=true/, () => json({ pageInfo: { totalResults: 1 }, items: [{ id: 'PL1', snippet: { title: 'Focus' }, contentDetails: { itemCount: 7 }, status: { privacyStatus: 'private' } }] })],
+    [/youtube\/v3\/playlists\?part=snippet%2Cstatus&id=PL1$/, () => json({ items: [{ id: 'PL1', snippet: { title: 'Focus' }, status: { privacyStatus: 'private' } }] })],
     [/youtube\/v3\/playlistItems\?part=snippet$/, () => json({ id: 'UExitem1', snippet: { title: 'Never Gonna', position: 0 } })],
     [/youtube\/v3\/playlistItems\?part=snippet&id=UExitem1$/, () => json({ items: [{ id: 'UExitem1', snippet: { title: 'Never Gonna', playlistId: 'PL1', position: 2 } }] })],
     [/youtube\/v3\/playlistItems\?id=UExitem1$/, () => new Response(null, { status: 204 })],
@@ -343,4 +344,53 @@ test('disconnect drops open picker sessions and their buttons', async t => {
   await service.disconnect();
   assert.ok(dismissed.includes('google-photos-sess-9'));
   await assert.rejects(service.photosPickStatus('sess-9'), /not connected/);
+});
+
+test('youtube_playlist_add: a private playlist is changed directly; a public or unlisted one waits for Approve', async t => {
+  const privacy: Record<string, string> = { PLpriv: 'private', PLpub: 'public', PLunl: 'unlisted' };
+  const { service, calls, panels, says } = await connected(t, [
+    [/youtube\/v3\/playlists\?part=snippet%2Cstatus&id=/, call => { const id = new URL(call.url).searchParams.get('id')!; return json({ items: privacy[id] ? [{ id, snippet: { title: 'List ' + id }, status: { privacyStatus: privacy[id] } }] : [] }); }],
+    [/youtube\/v3\/videos\?part=snippet&id=dQw4w9WgXcQ$/, () => json({ items: [{ id: 'dQw4w9WgXcQ', snippet: { title: 'Never Gonna' } }] })],
+    [/youtube\/v3\/playlistItems\?part=snippet$/, call => json({ id: 'item-' + JSON.parse(call.body.toString()).snippet.playlistId, snippet: { title: 'Never Gonna', position: 4 } })],
+  ]);
+  const adds = () => calls.filter(c => c.method === 'POST' && /playlistItems/.test(c.url)), before = panels.length;
+  const direct = await service.youtubePlaylistAdd('PLpriv', 'dQw4w9WgXcQ');
+  assert.equal(direct.added, true); assert.equal(direct.privacy, 'private'); assert.equal(adds().length, 1); assert.equal(panels.length, before, 'a private playlist needs no approval');
+  for (const id of ['PLpub', 'PLunl']) {
+    const made = adds().length, staged = await service.youtubePlaylistAdd('https://www.youtube.com/playlist?list=' + id, 'https://youtu.be/dQw4w9WgXcQ');
+    assert.equal(staged.approvalRequested, true); assert.equal(adds().length, made, `${id}: nothing added before Approve`);
+    assert.match(panels.at(-1)!.text, new RegExp(`^Add this video to your ${privacy[id]} YouTube playlist\\?[\\s\\S]*Video: Never Gonna[\\s\\S]*Playlist: List ${id} \\(${privacy[id]}\\)`));
+    assert.deepEqual(panels.at(-1)!.buttons[0].map(b => b.callback_data), ['googleok ' + staged.id, 'googleno ' + staged.id]);
+    await service.decide(staged.id, id === 'PLpub');
+  }
+  assert.equal(adds().length, 2); assert.equal(JSON.parse(adds()[1].body.toString()).snippet.playlistId, 'PLpub');
+  assert.match(says.at(-1)!, /Cancelled: add a video to unlisted YouTube playlist/);
+  await assert.rejects(service.youtubePlaylistAdd('PLmissing', 'dQw4w9WgXcQ'), /No YouTube playlist has that ID/);
+});
+
+test('Photos picker download: an interrupted item is skipped with a retry note and the items already saved are returned', async t => {
+  const expireTime = new Date(Date.now() + 3600_000).toISOString();
+  const media = [
+    { id: 'a1', type: 'PHOTO', mediaFile: { baseUrl: 'https://lh3.googleusercontent.com/ppa/ok1', mimeType: 'image/jpeg', filename: 'one.jpg' } },
+    { id: 'a2', type: 'PHOTO', mediaFile: { baseUrl: 'https://lh3.googleusercontent.com/ppa/cut', mimeType: 'image/jpeg', filename: 'two.jpg' } },
+    { id: 'a3', type: 'PHOTO', mediaFile: { baseUrl: 'https://lh3.googleusercontent.com/ppa/ok3', mimeType: 'image/jpeg', filename: 'three.jpg' } },
+  ];
+  let cut = true;
+  const { service, root } = await connected(t, [
+    [/photospicker\.googleapis\.com\/v1\/sessions$/, () => json({ id: 'sess-cut', pickerUri: 'https://photos.google.com/picker/x', expireTime })],
+    [/photospicker\.googleapis\.com\/v1\/sessions\/sess-cut$/, call => call.method === 'DELETE' ? json({}) : json({ id: 'sess-cut', expireTime, mediaItemsSet: true })],
+    [/photospicker\.googleapis\.com\/v1\/mediaItems\?/, () => json({ mediaItems: media })],
+    [/ppa\/ok1=d$/, () => new Response('ONE')], [/ppa\/ok3=d$/, () => new Response('THREE')],
+    [/ppa\/cut=d$/, () => cut ? new Response(new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array([1, 2])); c.error(new TypeError('terminated')); } })) : new Response('TWO')],
+  ]);
+  await service.photosPick();
+  const first = await service.photosPickDownload(root, 'sess-cut');
+  assert.deepEqual(first.files.map((f: { name: string }) => f.name), ['one.jpg', 'three.jpg']);
+  assert.deepEqual(first.skipped, [{ name: 'two.jpg', reason: 'Photos download: download interrupted; retry.' }]);
+  assert.equal(first.sessionDeleted, false); assert.match(first.next, /again for the rest/);
+  await assert.rejects(readFile(path.join(root, 'tmp/photos/sess-cut/two.jpg')));
+  cut = false;
+  const second = await service.photosPickDownload(root, 'sess-cut');
+  assert.deepEqual(second.files.map((f: { name: string }) => f.name), ['two.jpg'], 'saved items are not downloaded twice');
+  assert.equal(second.sessionDeleted, true); assert.equal(await readFile(path.join(root, 'tmp/photos/sess-cut/two.jpg'), 'utf8'), 'TWO');
 });
