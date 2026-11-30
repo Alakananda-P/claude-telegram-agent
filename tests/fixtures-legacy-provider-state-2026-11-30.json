@@ -1,0 +1,1139 @@
+{
+  "version": 1,
+  "offset": 812345,
+  "project": "default",
+  "sessions": {
+    "default": "provider-00000028-4e1a-9c2b-000000000028"
+  },
+  "active": null,
+  "lastJob": {
+    "id": "job-last",
+    "project": "default",
+    "startedAt": "2026-11-29T10:00:00.000Z",
+    "status": "completed",
+    "finishedAt": "2026-11-29T11:00:00.000Z"
+  },
+  "settings": {
+    "model": "claude-opus-5-5",
+    "effort": "xhigh",
+    "fast": true
+  },
+  "memoryEnabled": true,
+  "providerHealth": {
+    "anthropic": {
+      "status": "healthy",
+      "lastCheckedAt": "2026-11-29T10:00:00.000Z"
+    },
+    "openrouter": {
+      "status": "cooldown",
+      "cooldownUntil": "2026-11-29T12:00:00.000Z",
+      "lastError": "rate_limit",
+      "lastCheckedAt": "2026-11-29T11:00:00.000Z"
+    },
+    "gemini": {
+      "status": "cooldown",
+      "cooldownUntil": "2026-11-28T12:00:00.000Z",
+      "lastError": "authentication_failed",
+      "lastCheckedAt": "2026-11-28T11:00:00.000Z"
+    }
+  },
+  "conversations": [
+    {
+      "id": "provider-00000001-4e1a-9c2b-000000000001",
+      "project": "default",
+      "updatedAt": "2026-11-21T10:00:00.000Z",
+      "title": "Provider chat 1",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000002-4e1a-9c2b-000000000002",
+      "project": "default",
+      "updatedAt": "2026-11-22T10:00:00.000Z",
+      "title": "Provider chat 2",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000003-4e1a-9c2b-000000000003",
+      "project": "default",
+      "updatedAt": "2026-11-23T10:00:00.000Z",
+      "title": "Provider chat 3",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000004-4e1a-9c2b-000000000004",
+      "project": "default",
+      "updatedAt": "2026-11-24T10:00:00.000Z",
+      "title": "Provider chat 4",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000005-4e1a-9c2b-000000000005",
+      "project": "default",
+      "updatedAt": "2026-11-25T10:00:00.000Z",
+      "title": "Provider chat 5",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000006-4e1a-9c2b-000000000006",
+      "project": "default",
+      "updatedAt": "2026-11-26T10:00:00.000Z",
+      "title": "Provider chat 6",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000007-4e1a-9c2b-000000000007",
+      "project": "default",
+      "updatedAt": "2026-11-27T10:00:00.000Z",
+      "title": "Provider chat 7",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000008-4e1a-9c2b-000000000008",
+      "project": "default",
+      "updatedAt": "2026-11-28T10:00:00.000Z",
+      "title": "Provider chat 8",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000009-4e1a-9c2b-000000000009",
+      "project": "default",
+      "updatedAt": "2026-11-20T10:00:00.000Z",
+      "title": "Provider chat 9",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000010-4e1a-9c2b-000000000010",
+      "project": "default",
+      "updatedAt": "2026-11-21T10:00:00.000Z",
+      "title": "Provider chat 10",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000011-4e1a-9c2b-000000000011",
+      "project": "default",
+      "updatedAt": "2026-11-22T10:00:00.000Z",
+      "title": "Provider chat 11",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000012-4e1a-9c2b-000000000012",
+      "project": "default",
+      "updatedAt": "2026-11-23T10:00:00.000Z",
+      "title": "Provider chat 12",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000013-4e1a-9c2b-000000000013",
+      "project": "default",
+      "updatedAt": "2026-11-24T10:00:00.000Z",
+      "title": "Provider chat 13",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000014-4e1a-9c2b-000000000014",
+      "project": "default",
+      "updatedAt": "2026-11-25T10:00:00.000Z",
+      "title": "Provider chat 14",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000015-4e1a-9c2b-000000000015",
+      "project": "default",
+      "updatedAt": "2026-11-26T10:00:00.000Z",
+      "title": "Provider chat 15",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000016-4e1a-9c2b-000000000016",
+      "project": "default",
+      "updatedAt": "2026-11-27T10:00:00.000Z",
+      "title": "Provider chat 16",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000017-4e1a-9c2b-000000000017",
+      "project": "default",
+      "updatedAt": "2026-11-28T10:00:00.000Z",
+      "title": "Provider chat 17",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000018-4e1a-9c2b-000000000018",
+      "project": "default",
+      "updatedAt": "2026-11-20T10:00:00.000Z",
+      "title": "Provider chat 18",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000019-4e1a-9c2b-000000000019",
+      "project": "default",
+      "updatedAt": "2026-11-21T10:00:00.000Z",
+      "title": "Provider chat 19",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000020-4e1a-9c2b-000000000020",
+      "project": "default",
+      "updatedAt": "2026-11-22T10:00:00.000Z",
+      "title": "Provider chat 20",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000021-4e1a-9c2b-000000000021",
+      "project": "default",
+      "updatedAt": "2026-11-23T10:00:00.000Z",
+      "title": "Provider chat 21",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000022-4e1a-9c2b-000000000022",
+      "project": "default",
+      "updatedAt": "2026-11-24T10:00:00.000Z",
+      "title": "Provider chat 22",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000023-4e1a-9c2b-000000000023",
+      "project": "default",
+      "updatedAt": "2026-11-25T10:00:00.000Z",
+      "title": "Provider chat 23",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000024-4e1a-9c2b-000000000024",
+      "project": "default",
+      "updatedAt": "2026-11-26T10:00:00.000Z",
+      "title": "Provider chat 24",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000025-4e1a-9c2b-000000000025",
+      "project": "default",
+      "updatedAt": "2026-11-27T10:00:00.000Z",
+      "title": "Provider chat 25",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000026-4e1a-9c2b-000000000026",
+      "project": "default",
+      "updatedAt": "2026-11-28T10:00:00.000Z",
+      "title": "Provider chat 26",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000027-4e1a-9c2b-000000000027",
+      "project": "default",
+      "updatedAt": "2026-11-20T10:00:00.000Z",
+      "title": "Provider chat 27",
+      "titleSource": "auto"
+    },
+    {
+      "id": "provider-00000028-4e1a-9c2b-000000000028",
+      "project": "default",
+      "updatedAt": "2026-11-21T10:00:00.000Z",
+      "title": "Provider chat 28",
+      "titleSource": "auto"
+    },
+    {
+      "id": "claude-session-0001",
+      "project": "default",
+      "updatedAt": "2026-11-19T10:00:00.000Z",
+      "title": "Claude chat",
+      "titleSource": "model"
+    }
+  ],
+  "bindings": {
+    "claude-session-0001": "provider-00000001-4e1a-9c2b-000000000001",
+    "provider-00000001-4e1a-9c2b-000000000001": "provider-00000002-4e1a-9c2b-000000000002"
+  },
+  "drafts": {},
+  "modelCatalog": {
+    "fetchedAt": "2026-11-29T10:00:00.000Z",
+    "models": [
+      {
+        "id": "claude-fable-5-2",
+        "label": "Claude Fable 5.2",
+        "family": "fable",
+        "createdAt": "2026-11-09T18:30:00Z",
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      {
+        "id": "claude-opus-5-5",
+        "label": "Claude Opus 5.5",
+        "family": "opus",
+        "createdAt": "2026-09-21T16:24:00Z",
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      {
+        "id": "claude-sonnet-5-5",
+        "label": "Claude Sonnet 5.5",
+        "family": "sonnet",
+        "createdAt": "2026-09-28T00:00:00Z",
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    ]
+  },
+  "modelNotices": {
+    "opus": "claude-opus-5-5",
+    "fable": "claude-fable-5-2"
+  },
+  "tasks": [
+    {
+      "id": "legacy-task-01",
+      "project": "default",
+      "chatKey": "provider-00000002-4e1a-9c2b-000000000002",
+      "kind": "agent",
+      "status": "queued",
+      "prompt": "Old task 1",
+      "displayPrompt": "Old task 1",
+      "createdAt": "2026-11-21T10:00:00.000Z",
+      "startedAt": "2026-11-21T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      }
+    },
+    {
+      "id": "legacy-task-02",
+      "project": "default",
+      "chatKey": "provider-00000003-4e1a-9c2b-000000000003",
+      "kind": "agent",
+      "status": "queued",
+      "prompt": "Old task 2",
+      "displayPrompt": "Old task 2",
+      "createdAt": "2026-11-22T10:00:00.000Z",
+      "startedAt": "2026-11-22T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "high",
+        "fast": false
+      },
+      "apiRetry": {
+        "kind": "billing_error",
+        "attempts": 1,
+        "savedAt": "2026-11-28T10:00:00.000Z"
+      }
+    },
+    {
+      "id": "legacy-task-03",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "running",
+      "prompt": "Old task 3",
+      "displayPrompt": "Old task 3",
+      "createdAt": "2026-11-23T10:00:00.000Z",
+      "startedAt": "2026-11-23T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "deadlineAt": "2026-11-28T13:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-04",
+      "project": "default",
+      "chatKey": "provider-00000005-4e1a-9c2b-000000000005",
+      "kind": "agent",
+      "status": "cancelled",
+      "prompt": "Old task 4",
+      "displayPrompt": "Old task 4",
+      "createdAt": "2026-11-24T10:00:00.000Z",
+      "startedAt": "2026-11-24T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-24T12:00:00.000Z",
+      "failureKind": "owner_cancelled"
+    },
+    {
+      "id": "legacy-task-05",
+      "project": "default",
+      "chatKey": "provider-00000006-4e1a-9c2b-000000000006",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 5",
+      "displayPrompt": "Old task 5",
+      "createdAt": "2026-11-25T10:00:00.000Z",
+      "startedAt": "2026-11-25T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-25T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-06",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 6",
+      "displayPrompt": "Old task 6",
+      "createdAt": "2026-11-26T10:00:00.000Z",
+      "startedAt": "2026-11-26T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-26T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-07",
+      "project": "default",
+      "chatKey": "provider-00000008-4e1a-9c2b-000000000008",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 7",
+      "displayPrompt": "Old task 7",
+      "createdAt": "2026-11-27T10:00:00.000Z",
+      "startedAt": "2026-11-27T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-27T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-08",
+      "project": "default",
+      "chatKey": "provider-00000009-4e1a-9c2b-000000000009",
+      "kind": "agent",
+      "status": "failed",
+      "prompt": "Old task 8",
+      "displayPrompt": "Old task 8",
+      "createdAt": "2026-11-20T10:00:00.000Z",
+      "startedAt": "2026-11-20T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-20T12:00:00.000Z",
+      "failureKind": "api_failure"
+    },
+    {
+      "id": "legacy-task-09",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "cancelled",
+      "prompt": "Old task 9",
+      "displayPrompt": "Old task 9",
+      "createdAt": "2026-11-21T10:00:00.000Z",
+      "startedAt": "2026-11-21T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-21T12:00:00.000Z",
+      "failureKind": "owner_cancelled"
+    },
+    {
+      "id": "legacy-task-10",
+      "project": "default",
+      "chatKey": "provider-00000011-4e1a-9c2b-000000000011",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 10",
+      "displayPrompt": "Old task 10",
+      "createdAt": "2026-11-22T10:00:00.000Z",
+      "startedAt": "2026-11-22T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-22T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-11",
+      "project": "default",
+      "chatKey": "provider-00000012-4e1a-9c2b-000000000012",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 11",
+      "displayPrompt": "Old task 11",
+      "createdAt": "2026-11-23T10:00:00.000Z",
+      "startedAt": "2026-11-23T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-23T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-12",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 12",
+      "displayPrompt": "Old task 12",
+      "createdAt": "2026-11-24T10:00:00.000Z",
+      "startedAt": "2026-11-24T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-24T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-13",
+      "project": "default",
+      "chatKey": "provider-00000014-4e1a-9c2b-000000000014",
+      "kind": "agent",
+      "status": "failed",
+      "prompt": "Old task 13",
+      "displayPrompt": "Old task 13",
+      "createdAt": "2026-11-25T10:00:00.000Z",
+      "startedAt": "2026-11-25T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-25T12:00:00.000Z",
+      "failureKind": "api_failure"
+    },
+    {
+      "id": "legacy-task-14",
+      "project": "default",
+      "chatKey": "provider-00000015-4e1a-9c2b-000000000015",
+      "kind": "agent",
+      "status": "cancelled",
+      "prompt": "Old task 14",
+      "displayPrompt": "Old task 14",
+      "createdAt": "2026-11-26T10:00:00.000Z",
+      "startedAt": "2026-11-26T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-26T12:00:00.000Z",
+      "failureKind": "owner_cancelled"
+    },
+    {
+      "id": "legacy-task-15",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 15",
+      "displayPrompt": "Old task 15",
+      "createdAt": "2026-11-27T10:00:00.000Z",
+      "startedAt": "2026-11-27T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-27T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-16",
+      "project": "default",
+      "chatKey": "provider-00000017-4e1a-9c2b-000000000017",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 16",
+      "displayPrompt": "Old task 16",
+      "createdAt": "2026-11-20T10:00:00.000Z",
+      "startedAt": "2026-11-20T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-20T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-17",
+      "project": "default",
+      "chatKey": "provider-00000018-4e1a-9c2b-000000000018",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 17",
+      "displayPrompt": "Old task 17",
+      "createdAt": "2026-11-21T10:00:00.000Z",
+      "startedAt": "2026-11-21T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-21T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-18",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "failed",
+      "prompt": "Old task 18",
+      "displayPrompt": "Old task 18",
+      "createdAt": "2026-11-22T10:00:00.000Z",
+      "startedAt": "2026-11-22T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-22T12:00:00.000Z",
+      "failureKind": "api_failure"
+    },
+    {
+      "id": "legacy-task-19",
+      "project": "default",
+      "chatKey": "provider-00000020-4e1a-9c2b-000000000020",
+      "kind": "agent",
+      "status": "cancelled",
+      "prompt": "Old task 19",
+      "displayPrompt": "Old task 19",
+      "createdAt": "2026-11-23T10:00:00.000Z",
+      "startedAt": "2026-11-23T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-23T12:00:00.000Z",
+      "failureKind": "owner_cancelled"
+    },
+    {
+      "id": "legacy-task-20",
+      "project": "default",
+      "chatKey": "provider-00000021-4e1a-9c2b-000000000021",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 20",
+      "displayPrompt": "Old task 20",
+      "createdAt": "2026-11-24T10:00:00.000Z",
+      "startedAt": "2026-11-24T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-24T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-21",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 21",
+      "displayPrompt": "Old task 21",
+      "createdAt": "2026-11-25T10:00:00.000Z",
+      "startedAt": "2026-11-25T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "grok-4.7",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-25T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-22",
+      "project": "default",
+      "chatKey": "provider-00000023-4e1a-9c2b-000000000023",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 22",
+      "displayPrompt": "Old task 22",
+      "createdAt": "2026-11-26T10:00:00.000Z",
+      "startedAt": "2026-11-26T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "high",
+        "fast": true
+      },
+      "finishedAt": "2026-11-26T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-23",
+      "project": "default",
+      "chatKey": "provider-00000024-4e1a-9c2b-000000000024",
+      "kind": "agent",
+      "status": "failed",
+      "prompt": "Old task 23",
+      "displayPrompt": "Old task 23",
+      "createdAt": "2026-11-27T10:00:00.000Z",
+      "startedAt": "2026-11-27T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "xhigh",
+        "fast": true
+      },
+      "finishedAt": "2026-11-27T12:00:00.000Z",
+      "failureKind": "api_failure"
+    },
+    {
+      "id": "legacy-task-24",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "cancelled",
+      "prompt": "Old task 24",
+      "displayPrompt": "Old task 24",
+      "createdAt": "2026-11-20T10:00:00.000Z",
+      "startedAt": "2026-11-20T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "high",
+        "fast": true
+      },
+      "finishedAt": "2026-11-20T12:00:00.000Z",
+      "failureKind": "owner_cancelled"
+    },
+    {
+      "id": "legacy-task-25",
+      "project": "default",
+      "chatKey": "provider-00000026-4e1a-9c2b-000000000026",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 25",
+      "displayPrompt": "Old task 25",
+      "createdAt": "2026-11-21T10:00:00.000Z",
+      "startedAt": "2026-11-21T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "xhigh",
+        "fast": true
+      },
+      "finishedAt": "2026-11-21T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-26",
+      "project": "default",
+      "chatKey": "provider-00000027-4e1a-9c2b-000000000027",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 26",
+      "displayPrompt": "Old task 26",
+      "createdAt": "2026-11-22T10:00:00.000Z",
+      "startedAt": "2026-11-22T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "high",
+        "fast": true
+      },
+      "finishedAt": "2026-11-22T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-27",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 27",
+      "displayPrompt": "Old task 27",
+      "createdAt": "2026-11-23T10:00:00.000Z",
+      "startedAt": "2026-11-23T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "xhigh",
+        "fast": true
+      },
+      "finishedAt": "2026-11-23T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-28",
+      "project": "default",
+      "chatKey": "provider-00000001-4e1a-9c2b-000000000001",
+      "kind": "agent",
+      "status": "failed",
+      "prompt": "Old task 28",
+      "displayPrompt": "Old task 28",
+      "createdAt": "2026-11-24T10:00:00.000Z",
+      "startedAt": "2026-11-24T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "high",
+        "fast": true
+      },
+      "finishedAt": "2026-11-24T12:00:00.000Z",
+      "failureKind": "api_failure"
+    },
+    {
+      "id": "legacy-task-29",
+      "project": "default",
+      "chatKey": "provider-00000002-4e1a-9c2b-000000000002",
+      "kind": "agent",
+      "status": "cancelled",
+      "prompt": "Old task 29",
+      "displayPrompt": "Old task 29",
+      "createdAt": "2026-11-25T10:00:00.000Z",
+      "startedAt": "2026-11-25T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "xhigh",
+        "fast": true
+      },
+      "finishedAt": "2026-11-25T12:00:00.000Z",
+      "failureKind": "owner_cancelled"
+    },
+    {
+      "id": "legacy-task-30",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 30",
+      "displayPrompt": "Old task 30",
+      "createdAt": "2026-11-26T10:00:00.000Z",
+      "startedAt": "2026-11-26T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "high",
+        "fast": true
+      },
+      "finishedAt": "2026-11-26T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-31",
+      "project": "default",
+      "chatKey": "provider-00000004-4e1a-9c2b-000000000004",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 31",
+      "displayPrompt": "Old task 31",
+      "createdAt": "2026-11-27T10:00:00.000Z",
+      "startedAt": "2026-11-27T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "xhigh",
+        "fast": true
+      },
+      "finishedAt": "2026-11-27T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-32",
+      "project": "default",
+      "chatKey": "provider-00000005-4e1a-9c2b-000000000005",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 32",
+      "displayPrompt": "Old task 32",
+      "createdAt": "2026-11-20T10:00:00.000Z",
+      "startedAt": "2026-11-20T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "MiniMax-M3.1-Flash",
+        "effort": "high",
+        "fast": true
+      },
+      "finishedAt": "2026-11-20T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-33",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "failed",
+      "prompt": "Old task 33",
+      "displayPrompt": "Old task 33",
+      "createdAt": "2026-11-21T10:00:00.000Z",
+      "startedAt": "2026-11-21T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "openai/gpt-6.2-sol",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-21T12:00:00.000Z",
+      "failureKind": "api_failure"
+    },
+    {
+      "id": "legacy-task-34",
+      "project": "default",
+      "chatKey": "provider-00000007-4e1a-9c2b-000000000007",
+      "kind": "agent",
+      "status": "cancelled",
+      "prompt": "Old task 34",
+      "displayPrompt": "Old task 34",
+      "createdAt": "2026-11-22T10:00:00.000Z",
+      "startedAt": "2026-11-22T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "openai/gpt-6.2-sol",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-22T12:00:00.000Z",
+      "failureKind": "owner_cancelled"
+    },
+    {
+      "id": "legacy-task-35",
+      "project": "default",
+      "chatKey": "provider-00000008-4e1a-9c2b-000000000008",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 35",
+      "displayPrompt": "Old task 35",
+      "createdAt": "2026-11-23T10:00:00.000Z",
+      "startedAt": "2026-11-23T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "openai/gpt-6.2-sol",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-23T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-36",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 36",
+      "displayPrompt": "Old task 36",
+      "createdAt": "2026-11-24T10:00:00.000Z",
+      "startedAt": "2026-11-24T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "openai/gpt-6.2-sol",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-24T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-37",
+      "project": "default",
+      "chatKey": "provider-00000010-4e1a-9c2b-000000000010",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 37",
+      "displayPrompt": "Old task 37",
+      "createdAt": "2026-11-25T10:00:00.000Z",
+      "startedAt": "2026-11-25T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "openai/gpt-6.2-sol",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-25T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-38",
+      "project": "default",
+      "chatKey": "provider-00000011-4e1a-9c2b-000000000011",
+      "kind": "agent",
+      "status": "failed",
+      "prompt": "Old task 38",
+      "displayPrompt": "Old task 38",
+      "createdAt": "2026-11-26T10:00:00.000Z",
+      "startedAt": "2026-11-26T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "openai/gpt-6.2-sol",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-26T12:00:00.000Z",
+      "failureKind": "api_failure"
+    },
+    {
+      "id": "legacy-task-39",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "cancelled",
+      "prompt": "Old task 39",
+      "displayPrompt": "Old task 39",
+      "createdAt": "2026-11-27T10:00:00.000Z",
+      "startedAt": "2026-11-27T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "openai/gpt-6.2-sol",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-27T12:00:00.000Z",
+      "failureKind": "owner_cancelled"
+    },
+    {
+      "id": "legacy-task-40",
+      "project": "default",
+      "chatKey": "provider-00000013-4e1a-9c2b-000000000013",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 40",
+      "displayPrompt": "Old task 40",
+      "createdAt": "2026-11-20T10:00:00.000Z",
+      "startedAt": "2026-11-20T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "openai/gpt-6.2-sol",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-20T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-41",
+      "project": "default",
+      "chatKey": "provider-00000014-4e1a-9c2b-000000000014",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 41",
+      "displayPrompt": "Old task 41",
+      "createdAt": "2026-11-21T10:00:00.000Z",
+      "startedAt": "2026-11-21T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "gemini-4-neon",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-21T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-42",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 42",
+      "displayPrompt": "Old task 42",
+      "createdAt": "2026-11-22T10:00:00.000Z",
+      "startedAt": "2026-11-22T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "gemini-4-neon",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-22T12:00:00.000Z"
+    },
+    {
+      "id": "legacy-task-43",
+      "project": "default",
+      "chatKey": "provider-00000016-4e1a-9c2b-000000000016",
+      "kind": "agent",
+      "status": "failed",
+      "prompt": "Old task 43",
+      "displayPrompt": "Old task 43",
+      "createdAt": "2026-11-23T10:00:00.000Z",
+      "startedAt": "2026-11-23T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "gemini-4-neon",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-23T12:00:00.000Z",
+      "failureKind": "api_failure"
+    },
+    {
+      "id": "legacy-task-44",
+      "project": "default",
+      "chatKey": "provider-00000017-4e1a-9c2b-000000000017",
+      "kind": "agent",
+      "status": "cancelled",
+      "prompt": "Old task 44",
+      "displayPrompt": "Old task 44",
+      "createdAt": "2026-11-24T10:00:00.000Z",
+      "startedAt": "2026-11-24T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "gemini-4-neon",
+        "effort": "high",
+        "fast": false
+      },
+      "finishedAt": "2026-11-24T12:00:00.000Z",
+      "failureKind": "owner_cancelled"
+    },
+    {
+      "id": "legacy-task-45",
+      "project": "default",
+      "chatKey": "draft-default",
+      "kind": "agent",
+      "status": "completed",
+      "prompt": "Old task 45",
+      "displayPrompt": "Old task 45",
+      "createdAt": "2026-11-25T10:00:00.000Z",
+      "startedAt": "2026-11-25T11:00:00.000Z",
+      "interactive": true,
+      "settings": {
+        "model": "gemini-4-neon",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "finishedAt": "2026-11-25T12:00:00.000Z"
+    }
+  ],
+  "schedules": [],
+  "uploads": [],
+  "batches": [],
+  "purgedSessions": [],
+  "health": {
+    "claudeAt": "2026-11-29T10:00:00.000Z",
+    "telegramAt": "2026-11-29T10:00:00.000Z"
+  },
+  "queuePaused": false
+}

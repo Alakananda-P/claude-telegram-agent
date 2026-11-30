@@ -15,6 +15,15 @@ The official Agent SDK bundles the Claude Code engine (pinned SDK 0.3.314 /
 Claude Code 2.1.314). No separate Claude Code subscription is required for this
 API-key setup.
 
+**Claude only.** The bot runs Claude models through the Anthropic API key pool
+(or Claude Code OAuth) and nothing else; the earlier Gemini/Gemma, OpenRouter
+(GPT, DeepSeek, Claude fallback), xAI Grok and MiniMax routing has been removed.
+These Render environment variables are now unused and can be deleted:
+`GEMINI_API_KEYS`, `XAI_API_KEYS`, `MINIMAX_API_KEYS`, `OPENROUTER_API_KEYS`.
+Old saved state still loads: tasks or settings that name one of those models run
+the default Claude model, and old `provider-*` chats continue on their Claude
+version (or start fresh with the saved history as context).
+
 ## What it does
 
 - Live steering is always on. While Claude works, new owner text and transcribed

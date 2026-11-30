@@ -49,15 +49,8 @@ export interface Conversation {
   title?: string; titleSource?: 'fallback' | 'auto' | 'model' | 'manual'; titleAttempted?: boolean;
   trashedAt?: string; purgeAt?: string;
 }
-export interface ProviderHealthRecord {
-  status: 'healthy' | 'cooldown';
-  cooldownUntil?: string;
-  lastError?: string;
-  lastCheckedAt?: string;
-}
 export interface TelegramOutage { startedAt: string; endedAt: string; durationMs: number; failures: number; reason: string }
 export interface State {
-  providerHealth?: Record<string, ProviderHealthRecord>;
   projects?: ProjectRecord[];
   backgroundJobs?: BackgroundJob[];
   pendingMessageCleanup?: { chat: number; id: number; retryAt?: number; attempts?: number }[];
@@ -153,6 +146,9 @@ export class StateStore {
     // Older installations may contain retired budget accounting. Preserve work,
     // sessions and update offsets, but discard those obsolete fields.
     Reflect.deleteProperty(data, 'daily');
+    // The bot is Claude-only now: the removed multi-provider router's health records are unused.
+    // Old external model ids in settings/tasks and provider-* chat ids stay valid (see LEGACY_EXTERNAL_MODELS).
+    Reflect.deleteProperty(data, 'providerHealth');
     for (const job of [data.active, data.lastJob]) {
       if (job && typeof job === 'object') Reflect.deleteProperty(job, 'reserved');
     }

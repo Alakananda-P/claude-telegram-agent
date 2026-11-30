@@ -3,7 +3,7 @@ import { query, type Options, type SDKMessage, type SDKUserMessage } from '@anth
 import { SteeringInput } from './steering.js';
 import { configSecrets, type Config } from './config.js';
 import { workspaceServer, AUTO_WORKSPACE_TOOL_NAMES, type WorkspaceContext } from './workspace-tools.js';
-import { effectiveSettings, settingsLabel, type AgentSettings } from './settings.js';
+import { claudeSettings, effectiveSettings, settingsLabel, type AgentSettings } from './settings.js';
 import { SharedMemory } from './memory.js';
 import { SessionCatalog, SESSION_TOOL_NAMES, sessionServer } from './sessions.js';
 import { MEMORY_TOOL_NAMES, memoryServer } from './memory-tools.js';
@@ -43,7 +43,7 @@ export class AgentSafetyError extends AgentError {
   constructor(readonly category?: string) { super('Claude safety system stopped this response. No automatic retry or model switch was accepted. Use /fresh for a separate conversation with a short summary of earlier completed work, or /new chat for an empty conversation. The stopped request is not retried. Existing files, saved chats and memory are kept.'); this.name = 'AgentSafetyError'; }
 }
 export class AgentApiError extends AgentError {
-  constructor(readonly kind: string, message: string, readonly provider?: string) { super(message); }
+  constructor(readonly kind: string, message: string) { super(message); }
 }
 function apiFailure(error: string | undefined, detail: string): AgentApiError {
   // Inspect only SDK-marked error frames, never ordinary model text. Never
@@ -109,7 +109,8 @@ export class ClaudeRunner implements Runner {
 
   async run(request: AgentRequest, emit: (event: AgentEvent) => void | Promise<void>, abort: AbortController): Promise<AgentResult> {
     // Request settings were resolved by the controller (newest model, fast table, supported effort).
-    const selected = request.settings ?? effectiveSettings(this.config);
+    // A non-Claude model id never reaches the SDK: it runs the configured default Claude model.
+    const selected = claudeSettings(request.settings ?? effectiveSettings(this.config), { model: this.config.model });
     const memory = new SharedMemory(this.config.dataDir, configSecrets(this.config));
     const memoryText = request.memoryEnabled === false ? '' : await memory.context(request.prompt);
     const memoryPrompt = request.memoryEnabled === false

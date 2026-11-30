@@ -9,7 +9,6 @@ import { AgentApiError, ClaudeRunner, type Runner, type AgentRequest, type Query
 import { loadConfig } from '../src/config.js';
 import { StateStore } from '../src/state.js';
 import { CrashJournal } from '../src/crash-journal.js';
-import { ProviderRunner, RoutedRunner } from '../src/providers.js';
 import { apiFailureMessage, planApiRetry, MAX_SAVED_TASKS } from '../src/api-pause.js';
 import type { Message } from '../src/safety.js';
 import type { Buttons } from '../src/ui.js';
@@ -142,10 +141,27 @@ test('W48-09: SDK error results and stream failures that carry an API error are 
   await assert.rejects(run(frames([init, { ...base, subtype: 'error_during_execution', is_error: true, errors: ['secret-value'] }])), (e: unknown) => !(e instanceof AgentApiError) && /error_during_execution/.test((e as Error).message));
 });
 
-test('W48-09: a fallback provider that fails before doing anything does not hide the Claude credit error', async () => {
-  const fakeFetch: typeof fetch = async () => new Response(JSON.stringify({ error: { message: 'bad request' } }), { status: 400 });
-  const providers = new ProviderRunner({ keys: { openrouter: ['or-1'] } }, undefined, fakeFetch);
-  const claude: Runner = { async run() { throw new AgentApiError('billing_error', 'Out of credits'); } };
-  await assert.rejects(new RoutedRunner(claude, providers).run({ prompt: 'hi', cwd: '.', settings: { model: 'claude-opus-5-5', effort: 'high', fast: false } }, () => {}, new AbortController()),
-    (e: unknown) => e instanceof AgentApiError && e.kind === 'billing_error');
+test('Claude-only: a saved task from an old external model re-runs on Claude after recovery, never on that model or its provider-* chat', async () => {
+  let broke = true; const calls: AgentRequest[] = [];
+  const { bot, store, lasting, panels } = await setup({ async run(r, emit) {
+    calls.push(r); await emit({ type: 'session', id: 'claude-chat-' + calls.length });
+    if (broke) throw new AgentApiError('billing_error', 'Out of credits');
+    return { text: 'Done', session: 'claude-chat-' + calls.length, cumulativeCost: 0 };
+  } });
+  // State written by the multi-provider version: an external model choice and a provider-* chat.
+  store.data.settings = { model: 'MiniMax-M3.1-Flash', effort: 'xhigh', fast: true };
+  store.data.conversations!.push({ id: 'provider-old', project: 'default', updatedAt: new Date().toISOString() });
+  store.data.sessions.default = 'provider-old';
+  await bot.handle(message('old chat job', 1)); await bot.idle();
+  assert.equal(calls[0].settings!.model, 'claude-opus-5-5'); assert.equal(calls[0].settings!.effort, 'xhigh');
+  assert.equal(calls[0].session, undefined, 'a provider-* chat with no Claude version starts fresh');
+  assert.ok(lasting.some(t => /Claude credits ran out \(billing error\)/.test(t)), 'the Claude failure is reported, with no fallback');
+  assert.ok(![...lasting, ...panels.map(p => p.text)].some(t => /MiniMax|Gemini|Grok|GPT|OpenRouter|DeepSeek/i.test(t)));
+  assert.equal(store.data.tasks![0].settings!.model, 'claude-opus-5-5', 'new tasks store the Claude model');
+  // A task saved before the update still names the external model; its re-run uses Claude.
+  store.data.tasks![0].settings = { model: 'grok-4.7', effort: 'high', fast: false };
+  broke = false;
+  const keys = keyOf(bot); await keys.success(keys.list()[0].id, 'check'); await bot.idle();
+  assert.equal(calls.length, 2); assert.equal(calls[1].settings!.model, 'claude-opus-5-5'); assert.equal(calls[1].settings!.effort, 'high');
+  assert.equal(store.data.tasks![0].status, 'completed');
 });

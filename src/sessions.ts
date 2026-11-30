@@ -108,7 +108,7 @@ export class SessionCatalog {
     }
     await this.store.save();
   }
-  /** E3: newest Claude (non provider-*) version of this chat, so the Claude runner never resumes a provider session id. */
+  /** E3: newest Claude version of this chat (not a legacy provider-* id from the removed multi-provider runner), so the Claude runner never resumes a provider session id. */
   claudeVersion(id: string): string | undefined {
     try { return [...this.group(id)].filter(v => !v.id.startsWith('provider-') && !v.trashedAt).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]?.id; } catch { return undefined; }
   }

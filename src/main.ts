@@ -19,7 +19,6 @@ import { Automation } from './automation.js';
 import { KeyPool, messageProbe } from './key-pool.js';
 import { ModelCatalog, fetchModels } from './models.js';
 import { PriceBook, fetchPricingPage } from './pricing.js';
-import { ProviderHealthTracker, ProviderRunner, RoutedRunner } from './providers.js';
 import { UpdateClient, updateConfig } from './updater.js';
 import { CrashJournal, type PreviousRun } from './crash-journal.js';
 
@@ -72,17 +71,9 @@ async function main(): Promise<void> {
   const refreshModels = () => { if (models.due()) void models.refresh().then(() => Promise.all([announce(), checkPrices()])).catch(() => {}); };
   refreshModels();
   const modelTimer = setInterval(refreshModels, 60 * 60_000); modelTimer.unref();
+  // Claude only: the key pool rotates and rechecks Anthropic keys; API pauses and saved-task re-runs live in the controller.
   const claudeRunner = new ResilientRunner(config, store, undefined, undefined, keys);
-  const providerHealth = new ProviderHealthTracker(store);
-  const providerRunner = new ProviderRunner(config.providers, config);
-  const routedRunner = new RoutedRunner(claudeRunner, providerRunner, providerHealth, async () => {
-    const selected = keys.selectedConfig();
-    if (!selected) return false;
-    if (!selected.apiKey) return true;
-    const probe = await messageProbe(ledger)(selected.apiKey, AbortSignal.timeout(15_000));
-    return probe.ok;
-  });
-  const controller = new Controller(config, store, telegram, routedRunner, ledger, new HaikuTitles(config, ledger, undefined, () => keys.selectedConfig()), keys, undefined, new LiveSteerResponder(config, ledger, undefined, () => keys.selectedConfig()));
+  const controller = new Controller(config, store, telegram, claudeRunner, ledger, new HaikuTitles(config, ledger, undefined, () => keys.selectedConfig()), keys, undefined, new LiveSteerResponder(config, ledger, undefined, () => keys.selectedConfig()));
   controller.models = models;
   controller.crashJournal = journal;
   const updates = updateConfig(process.env); if (updates) controller.updates = new UpdateClient(updates);

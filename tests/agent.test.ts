@@ -352,6 +352,15 @@ test('a failed input preparation racing with the last result cannot leave the co
   assert.equal(steering.accepting, false);
 });
 
+test('Claude-only: a non-Claude model id from old settings never reaches the SDK; the default Claude model runs', async () => {
+  for (const model of ['grok-4.7', 'openai/gpt-6.2-sol', 'gemini-4-neon', 'MiniMax-M3.1-Flash', 'anthropic/claude-opus-5.5']) {
+    let options!: Options;
+    const output = await new ClaudeRunner(config, factory([init, result], o => { options = o; })).run({ prompt: 'x', cwd: '/work', settings: { model, effort: 'high', fast: true } }, () => {}, new AbortController());
+    assert.equal(options.model, config.model); assert.equal(options.model, 'claude-opus-5-5'); assert.equal(options.effort, 'high');
+    assert.equal(output.text, result.result);
+  }
+});
+
 test('a plan-mode request starts the SDK in plan mode and the init guard follows the requested mode', async () => {
   let options!: Options;
   const planned = await new ClaudeRunner(config, factory([{ ...init, permissionMode: 'plan' }, result], o => { options = o; })).run({ prompt: 'x', cwd: '/work', planMode: true }, () => {}, new AbortController());

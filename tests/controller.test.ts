@@ -1161,12 +1161,46 @@ test('typing stops after the answer and resumes when an owner steer restarts wor
   release(); await bot.idle();
 });
 
-test('E3: the Claude runner never resumes a provider-* session id', () => {
+test('E3: the Claude runner never resumes a legacy provider-* session id', () => {
   const latest = (id: string) => id === 'provider-1' ? 'claude-session' : undefined;
-  assert.equal(resumeSession('claude-a', 'claude-opus-4-1', latest), 'claude-a');
-  assert.equal(resumeSession('provider-1', 'claude-opus-4-1', latest), 'claude-session');
-  assert.equal(resumeSession('provider-2', 'claude-opus-4-1', latest), undefined);
-  assert.equal(resumeSession(undefined, 'claude-opus-4-1', latest), undefined);
+  assert.equal(resumeSession('claude-a', latest), 'claude-a');
+  assert.equal(resumeSession('provider-1', latest), 'claude-session');
+  assert.equal(resumeSession('provider-2', latest), undefined);
+  assert.equal(resumeSession(undefined, latest), undefined);
+});
+
+test('E3: a chat whose newest version is a legacy provider-* id resumes its Claude version, with history as context', async () => {
+  const { bot, store, calls, dataDir } = await setup();
+  const archive = new ChatArchive(path.join(dataDir, 'bot', 'chats'), []);
+  await bot.handle(message('first on Claude')); await bot.idle();
+  const claudeId = store.data.sessions.default; assert.equal(claudeId, 'session-1');
+  // The removed multi-provider runner answered the next turn under a provider-* id.
+  await bot.sessions.bind(claudeId, 'provider-abc', 'default'); store.data.sessions.default = 'provider-abc';
+  await archive.append('provider-abc', { role: 'assistant', text: 'Provider-era answer' });
+  await bot.handle(message('continue')); await bot.idle();
+  assert.equal(calls[1].session, 'session-1', 'never the provider-* id');
+  assert.match(calls[1].resumeContext ?? '', /Provider-era answer/);
+});
+
+test('Claude-only: the /model menu lists Claude families only, and an old external choice runs the default Claude model', async () => {
+  const { bot, store, calls, panels } = await setup();
+  store.data.settings = { model: 'gemini-4-neon', effort: 'max', fast: false };
+  await bot.handle(message('/model'));
+  const labels = panels.at(-1)!.buttons.flat().map(b => b.text).join(' ');
+  assert.match(labels, /Opus/); assert.doesNotMatch(labels, /Gemini|Grok|MiniMax|GPT|DeepSeek|Gemma/);
+  assert.match(panels.at(-1)!.text, /Current: Opus 5\.5/);
+  await bot.handle(message('/model gemini-4-neon'));
+  assert.equal(store.data.settings.model, 'gemini-4-neon', 'an external model id is not a valid choice');
+  await bot.handle(message('/efforts'));
+  assert.match(panels.at(-1)!.text, /Current: max/);
+  await bot.handle(message('Hello')); await bot.idle();
+  assert.equal(calls[0].settings!.model, 'claude-opus-5-5'); assert.equal(calls[0].settings!.effort, 'max');
+  // A queued task saved with an external model also runs Claude.
+  await bot.automation.enqueue({ kind: 'agent', project: 'default', chatKey: 'draft-x', prompt: 'old queued task', settings: { model: 'openai/gpt-6.2-sol', effort: 'high', fast: true }, interactive: true });
+  await bot.tick(); await bot.idle();
+  assert.equal(calls.length, 2); assert.equal(calls[1].settings!.model, 'claude-opus-5-5'); assert.equal(calls[1].settings!.fast, true);
+  await bot.handle(message('/model sonnet'));
+  assert.deepEqual(store.data.settings, { model: 'claude-sonnet-5-5', effort: 'max', fast: false });
 });
 
 test('header shows typing while background work runs and stops when it ends (bots have no online status)', async () => {
