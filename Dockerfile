@@ -19,7 +19,8 @@ COPY docker-entrypoint.sh /usr/local/bin/telegram-agent-entrypoint
 RUN chmod 755 /usr/local/bin/telegram-agent-entrypoint && mkdir -p /data
 ENV NODE_ENV=production DATA_DIR=/data HOME=/data/home \
     VIRTUAL_ENV=/data/venv \
-    PATH=/data/venv/bin:/data/home/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    PATH=/data/venv/bin:/data/home/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    AGENT_PATH=/data/venv/bin:/data/home/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # Root is used only for mounted-volume ownership, then entrypoint drops to node.
 ENTRYPOINT ["/usr/local/bin/telegram-agent-entrypoint"]
-CMD ["node", "dist/main.js"]
+CMD ["/usr/local/bin/node", "dist/main.js"]

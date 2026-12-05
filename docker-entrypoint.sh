@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 umask 077
+# Root steps use only root-owned system folders; the worker-writable
+# folders come back only after root is dropped.
+AGENT_PATH="${AGENT_PATH:-$PATH}"
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 
 # Fixed, explicitly scoped mount. Never chown recursively or follow symlinks.
 if [ "${DATA_DIR:-/data}" != /data ]; then
@@ -20,13 +25,13 @@ for target in /data /data/home /data/claude /data/bot /data/workspaces /data/ven
 done
 if [ "$(id -u)" = 0 ]; then
   if [ ! -x /data/venv/bin/python ]; then
-    gosu node python3 -m venv /data/venv
+    /usr/sbin/gosu node /usr/bin/python3 -m venv /data/venv
   fi
   # Run the signal-forwarding init with the same UID as the worker. Render may
   # restrict CAP_KILL, so a root tini cannot reliably signal a gosu child.
-  exec gosu node /usr/bin/tini -g -- "$@"
+  exec /usr/sbin/gosu node /usr/bin/env PATH="$AGENT_PATH" /usr/bin/tini -g -- "$@"
 fi
 if [ ! -x /data/venv/bin/python ]; then
-  python3 -m venv /data/venv
+  /usr/bin/python3 -m venv /data/venv
 fi
-exec /usr/bin/tini -g -- "$@"
+exec /usr/bin/env PATH="$AGENT_PATH" /usr/bin/tini -g -- "$@"
