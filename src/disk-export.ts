@@ -1,12 +1,13 @@
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
+import https from 'node:https';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
-const CHUNK_BYTES = 64 * 1024 * 1024;
+const CHUNK_BYTES = 32 * 1024 * 1024;
 const RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
 
 interface ExportTarget {
@@ -36,13 +37,45 @@ function encryptPayload(key: Buffer, aad: string, plain: Buffer): Buffer {
   return Buffer.concat([iv, cipher.getAuthTag(), ct]);
 }
 
-async function listReleaseAssets(target: ExportTarget, signal: AbortSignal): Promise<{ id: number; name: string; size: number }[]> {
-  const res = await fetch(`https://api.github.com/repos/${target.repo}/releases/${target.releaseId}/assets?per_page=100`, {
-    headers: { authorization: `Bearer ${target.token}`, accept: 'application/vnd.github+json', 'user-agent': 'private-telegram-agent' },
-    signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+function httpsRequest(url: string, options: { method: string; headers: Record<string, string>; body?: Buffer; signal: AbortSignal; timeoutMs?: number }): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, {
+      method: options.method,
+      headers: options.headers,
+      timeout: options.timeoutMs ?? 180_000,
+    }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    const onAbort = () => req.destroy(new Error('Aborted'));
+    options.signal.addEventListener('abort', onAbort, { once: true });
+    req.on('timeout', () => req.destroy(new Error('HTTPS request timed out')));
+    req.on('error', err => {
+      options.signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    req.on('close', () => options.signal.removeEventListener('abort', onAbort));
+    if (options.body) req.end(options.body);
+    else req.end();
   });
-  if (!res.ok) throw new Error(`Asset list HTTP ${res.status}`);
-  return (await res.json()) as { id: number; name: string; size: number }[];
+}
+
+function safeErrorText(error: unknown, token: string): string {
+  const e = error as { code?: string; message?: string; cause?: { code?: string; message?: string } } | undefined;
+  const parts = [e?.code, e?.message, e?.cause?.code, e?.cause?.message].filter(Boolean).join(' | ');
+  return (parts || 'unknown error').split(token).join('[REDACTED]').slice(0, 300);
+}
+
+async function listReleaseAssets(target: ExportTarget, signal: AbortSignal): Promise<{ id: number; name: string; size: number }[]> {
+  const res = await httpsRequest(`https://api.github.com/repos/${target.repo}/releases/${target.releaseId}/assets?per_page=100`, {
+    method: 'GET',
+    headers: { authorization: `Bearer ${target.token}`, accept: 'application/vnd.github+json', 'user-agent': 'private-telegram-agent' },
+    signal,
+    timeoutMs: 30_000,
+  });
+  if (res.status < 200 || res.status >= 300) throw new Error(`Asset list HTTP ${res.status}`);
+  return JSON.parse(res.body) as { id: number; name: string; size: number }[];
 }
 
 async function uploadAsset(target: ExportTarget, name: string, bytes: Buffer, signal: AbortSignal): Promise<void> {
@@ -50,7 +83,7 @@ async function uploadAsset(target: ExportTarget, name: string, bytes: Buffer, si
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
     try {
-      const res = await fetch(uploadUrl, {
+      const res = await httpsRequest(uploadUrl, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${target.token}`,
@@ -59,28 +92,34 @@ async function uploadAsset(target: ExportTarget, name: string, bytes: Buffer, si
           'content-type': 'application/octet-stream',
           'content-length': String(bytes.byteLength),
         },
-        body: new Uint8Array(bytes),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
+        body: bytes,
+        signal,
+        timeoutMs: 180_000,
       });
-      if (res.ok) return;
+      if (res.status >= 200 && res.status < 300) return;
       if (res.status === 422) {
         const assets = await listReleaseAssets(target, signal).catch(() => []);
         const existing = assets.find(a => a.name === name);
         if (existing) {
           if (existing.size === bytes.byteLength) return;
-          await fetch(`https://api.github.com/repos/${target.repo}/releases/assets/${existing.id}`, {
+          await httpsRequest(`https://api.github.com/repos/${target.repo}/releases/assets/${existing.id}`, {
             method: 'DELETE',
             headers: { authorization: `Bearer ${target.token}`, accept: 'application/vnd.github+json', 'user-agent': 'private-telegram-agent' },
-            signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+            signal,
+            timeoutMs: 30_000,
           }).catch(() => {});
         }
       }
+      const errMsg = `Upload ${name} HTTP ${res.status}: ${res.body.slice(0, 200)}`;
       if (attempt >= RETRY_DELAYS_MS.length || (res.status >= 400 && res.status < 500 && res.status !== 429 && res.status !== 422)) {
-        throw new Error(`Upload ${name} failed with HTTP ${res.status}`);
+        throw new Error(errMsg);
       }
+      console.warn(`Disk export retry (${attempt + 1}) for ${name}: ${errMsg}`);
     } catch (error) {
       if (signal.aborted) throw error;
-      if (attempt >= RETRY_DELAYS_MS.length) throw error;
+      const msg = safeErrorText(error, target.token);
+      if (attempt >= RETRY_DELAYS_MS.length) throw new Error(`${name}: ${msg}`);
+      console.warn(`Disk export retry (${attempt + 1}) for ${name}: ${msg}`);
     }
     await delay(RETRY_DELAYS_MS[attempt], undefined, { signal });
   }
@@ -113,7 +152,10 @@ export async function runDiskExport(dataDir: string, encryptionKeyHex: string | 
   }
   const key = Buffer.from(encryptionKeyHex, 'hex');
   const du = await topLevelDiskUsage(dataDir);
-  console.log(`Disk export starting: id=${target.id}; entries=${du.length}.`);
+  console.log(`Disk export starting: id=${target.id}; du=${du.join(', ')}`);
+
+  const infoEncrypted = encryptPayload(key, `${target.id}:info`, Buffer.from(JSON.stringify({ id: target.id, du, startedAt: new Date().toISOString() })));
+  await uploadAsset(target, `${target.id}-info.enc`, infoEncrypted, signal);
 
   const child = spawn('tar', ['--warning=no-file-changed', '--ignore-failed-read', '-czf', '-', '-C', dataDir, '.'], {
     stdio: ['ignore', 'pipe', 'pipe'],
