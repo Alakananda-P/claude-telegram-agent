@@ -49,17 +49,17 @@ function apiFailure(error: string | undefined, detail: string): AgentApiError {
   // Inspect only SDK-marked error frames, never ordinary model text. Never
   // echo upstream descriptions, which may contain prompts or credentials.
   if (error === 'authentication_failed' || error === 'cloud_credential_error') {
-    return new AgentApiError('authentication_failed', 'Claude API key was rejected. Update the Anthropic API key in Render; this is an authentication failure, not a model switch.');
+    return new AgentApiError('authentication_failed', 'Claude API key was rejected. Update the API key in Render (OPENAI_API_KEY / PERPLEXITY_API_KEY in bridge mode); this is an authentication failure, not a model switch.');
   }
   if (error === 'billing_error' || /credit balance|insufficient credits|credit.*too low/i.test(detail)) {
-    return new AgentApiError('billing_error', 'Claude API billing or credits blocked this request. Check the Anthropic account balance and billing settings.');
+    return new AgentApiError('billing_error', 'Claude API billing or credits blocked this request. Check the provider account balance (OpenAI or Perplexity in bridge mode) and billing settings.');
   }
   const messages: Record<string, string> = {
     rate_limit: 'Claude API rate limit or account spend limit reached. Check account limits before retrying.',
     overloaded: 'Claude API is temporarily overloaded. Please retry shortly.',
     server_error: 'Claude API had a server error. Please retry shortly.',
     model_not_found: 'The selected Claude model is unavailable to this API key. Check model access.',
-    account_on_hold: 'The Claude account is on hold. Check the Anthropic account.',
+    account_on_hold: 'The Claude account is on hold. Check the provider account.',
     verification_required: 'The Claude account requires verification in Anthropic Console.',
     oauth_org_not_allowed: 'The Claude account is not allowed to access this organization.',
     invalid_request: 'Claude API rejected the request configuration. Check model and account limits.',

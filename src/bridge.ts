@@ -42,11 +42,32 @@ function sanitizeSchema(node: unknown): unknown {
   return out;
 }
 
-function textFromBlocks(blocks: unknown): { text: string; images: string[] } {
-  if (typeof blocks === 'string') return { text: blocks, images: [] };
-  if (!Array.isArray(blocks)) return { text: '', images: [] };
+/** Responses API part for an Anthropic `document` block (PDF or plain text); undefined when unusable. */
+export function documentPart(b: Record<string, unknown>): Record<string, unknown> | undefined {
+  const s = b.source && typeof b.source === 'object' ? b.source as Record<string, unknown> : undefined;
+  if (!s) return undefined;
+  const title = typeof b.title === 'string' && b.title.trim() ? b.title.trim() : '';
+  if (s.type === 'base64' && typeof s.data === 'string' && s.data) {
+    const media = typeof s.media_type === 'string' && s.media_type ? s.media_type : 'application/pdf';
+    const ext = media === 'application/pdf' ? 'pdf' : media.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'bin';
+    const filename = (title.replace(/[^A-Za-z0-9._ -]/g, '_').slice(0, 80) || 'document') + (title.toLowerCase().endsWith('.' + ext) ? '' : '.' + ext);
+    return { type: 'input_file', filename, file_data: `data:${media};base64,${s.data}` };
+  }
+  if (s.type === 'url' && typeof s.url === 'string' && s.url) return { type: 'input_file', file_url: s.url };
+  if (s.type === 'text' && typeof s.data === 'string') return { type: 'input_text', text: (title ? `Document: ${title}\n` : '') + s.data };
+  if (s.type === 'content' && Array.isArray(s.content)) {
+    const text = s.content.map(c => c && typeof c === 'object' && (c as { type?: unknown }).type === 'text' ? String((c as { text?: unknown }).text ?? '') : '').filter(Boolean).join('\n');
+    if (text) return { type: 'input_text', text: (title ? `Document: ${title}\n` : '') + text };
+  }
+  return undefined;
+}
+
+function textFromBlocks(blocks: unknown): { text: string; images: string[]; files: Record<string, unknown>[] } {
+  if (typeof blocks === 'string') return { text: blocks, images: [], files: [] };
+  if (!Array.isArray(blocks)) return { text: '', images: [], files: [] };
   const parts: string[] = [];
   const images: string[] = [];
+  const files: Record<string, unknown>[] = [];
   for (const item of blocks) {
     if (!item || typeof item !== 'object') continue;
     const b = item as Record<string, unknown>;
@@ -58,9 +79,16 @@ function textFromBlocks(blocks: unknown): { text: string; images: string[] } {
       } else if (s.type === 'url' && typeof s.url === 'string') {
         images.push(s.url);
       }
+    } else if (b.type === 'document') {
+      const part = documentPart(b);
+      if (part?.type === 'input_text') parts.push(String(part.text));
+      else if (part) files.push(part);
+    } else if (b.type === 'search_result' && Array.isArray(b.content)) {
+      const body = b.content.map(c => c && typeof c === 'object' ? String((c as { text?: unknown }).text ?? '') : '').filter(Boolean).join('\n');
+      parts.push(`${String(b.title ?? '')} (${String(b.source ?? '')})\n${body}`.trim());
     }
   }
-  return { text: parts.join('\n'), images };
+  return { text: parts.join('\n'), images, files };
 }
 
 export function buildResponsesRequest(
@@ -98,6 +126,7 @@ export function buildResponsesRequest(
       bufferedContent = [];
     };
     const extraImages: string[] = [];
+    const extraFiles: Record<string, unknown>[] = [];
     for (const rawBlock of m.content) {
       if (!rawBlock || typeof rawBlock !== 'object') continue;
       const b = rawBlock as Record<string, unknown>;
@@ -110,6 +139,9 @@ export function buildResponsesRequest(
           ? `data:${s.media_type};base64,${s.data}`
           : s.type === 'url' && typeof s.url === 'string' ? s.url : '';
         if (imageUrl) bufferedContent.push({ type: 'input_image', image_url: imageUrl });
+      } else if (b.type === 'document' && role === 'user') {
+        const part = documentPart(b);
+        if (part) bufferedContent.push(part);
       } else if (b.type === 'tool_use' && role === 'assistant') {
         flushContent();
         const callId = sanitizeId(String(b.id ?? randomBytes(8).toString('hex')));
@@ -118,20 +150,23 @@ export function buildResponsesRequest(
       } else if (b.type === 'tool_result') {
         flushContent();
         const callId = sanitizeId(String(b.tool_use_id ?? ''));
-        const { text, images } = textFromBlocks(b.content);
-        const out = b.is_error ? `[ERROR] ${text || 'Tool failed'}` : (text || '(empty)');
+        const { text, images, files } = textFromBlocks(b.content);
+        const attached = images.length || files.length ? 'Attached below as a separate message.' : '';
+        const out = b.is_error ? `[ERROR] ${text || 'Tool failed'}` : (text || attached || '(empty)');
         input.push({ type: 'function_call_output', call_id: callId, output: out });
         extraImages.push(...images);
+        extraFiles.push(...files);
       }
     }
     flushContent();
-    if (extraImages.length) {
+    if (extraImages.length || extraFiles.length) {
       input.push({
         type: 'message',
         role: 'user',
         content: [
-          { type: 'input_text', text: 'Image(s) returned by the tool above:' },
+          { type: 'input_text', text: extraFiles.length && !extraImages.length ? 'File(s) returned by the tool above:' : extraFiles.length ? 'Image(s) and file(s) returned by the tool above:' : 'Image(s) returned by the tool above:' },
           ...extraImages.map(image_url => ({ type: 'input_image', image_url })),
+          ...extraFiles,
         ],
       });
     }
@@ -143,6 +178,9 @@ export function buildResponsesRequest(
       if (!rawTool || typeof rawTool !== 'object') continue;
       const t = rawTool as Record<string, unknown>;
       if (typeof t.name !== 'string' || !t.name) continue;
+      // Anthropic server tools (web_search_2025xxxx, web_fetch, code_execution...) have a versioned type and no
+      // input_schema. Providers reject them as functions ("web_search" is reserved); the bridge answers web_search itself.
+      if (typeof t.type === 'string' && t.type !== 'custom' && !t.input_schema) continue;
       tools.push({
         type: 'function',
         name: t.name,
@@ -168,7 +206,10 @@ export function buildResponsesRequest(
     ? String((body.output_config as { effort?: unknown }).effort)
     : target.effort;
   const thinkingDisabled = (body.thinking as { type?: unknown } | undefined)?.type === 'disabled';
-  const maxOutputTokens = Math.min(Math.max(Number(body.max_tokens) || 8192, 16), 32768);
+  // Every bridged model accepted 128k output tokens in a live probe (5 Dec 2026); reasoning tokens count toward it.
+  const maxOutputTokens = Math.min(Math.max(Number(body.max_tokens) || 8192, 16), MAX_OUTPUT_TOKENS);
+  const outputConfig = body.output_config && typeof body.output_config === 'object' ? body.output_config as Record<string, unknown> : {};
+  const format = (outputConfig.format ?? body.output_format) as { type?: unknown; schema?: unknown } | undefined;
 
   const payload: Record<string, unknown> = {
     model: route.model,
@@ -187,7 +228,40 @@ export function buildResponsesRequest(
   if (target.fast && route.isOpenAiFamily && supportsFast(target.targetModel)) {
     payload.service_tier = 'fast';
   }
+  if (format && format.type === 'json_schema' && format.schema && typeof format.schema === 'object') {
+    payload.text = { format: { type: 'json_schema', name: 'output', schema: sanitizeSchema(format.schema), strict: false } };
+  }
   return payload;
+}
+
+export const MAX_OUTPUT_TOKENS = 128_000;
+
+/** True when the CLI asks only for Anthropic's server-side web search (its WebSearch tool side query). */
+export function isWebSearchRequest(body: Record<string, unknown>): boolean {
+  const tools = Array.isArray(body.tools) ? body.tools as Record<string, unknown>[] : [];
+  return tools.some(t => t && typeof t.type === 'string' && t.type.startsWith('web_search_'));
+}
+
+export interface SearchHit { title: string; url: string; snippet?: string; date?: string }
+
+/** Last user text of a request, for the web search side query ("Perform a web search for the query: ..."). */
+export function webSearchQuery(body: Record<string, unknown>): string {
+  const messages = Array.isArray(body.messages) ? body.messages as { role?: unknown; content?: unknown }[] : [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role !== 'user') continue;
+    const text = typeof m.content === 'string' ? m.content : textFromBlocks(m.content).text;
+    if (text.trim()) return text.replace(/^\s*Perform a web search for the query:\s*/i, '').trim().slice(0, 2000);
+  }
+  return '';
+}
+
+/** Perplexity Search API body for an Anthropic web_search tool (allowed/blocked domains map to search_domain_filter). */
+export function perplexitySearchBody(query: string, tool: Record<string, unknown> | undefined): Record<string, unknown> {
+  const allowed = Array.isArray(tool?.allowed_domains) ? (tool!.allowed_domains as unknown[]).filter((d): d is string => typeof d === 'string') : [];
+  const blocked = Array.isArray(tool?.blocked_domains) ? (tool!.blocked_domains as unknown[]).filter((d): d is string => typeof d === 'string') : [];
+  const filter = [...allowed, ...blocked.map(d => '-' + d)].slice(0, 200);
+  return { query, max_results: 10, ...(filter.length ? { search_domain_filter: filter } : {}) };
 }
 
 function anthropicErrorPayload(status: number, detail: string, secrets: string[] = []): { httpStatus: number; body: Record<string, unknown> } {
@@ -331,8 +405,12 @@ export class ResponsesBridge {
     const body = await this.readJson(req);
     const cliModel = String(body.model ?? 'claude-opus-5-5');
     const stream = body.stream === true;
-    const routes = resolveRoutes(cliModel, target);
     const secrets = [target.openaiApiKey ?? '', target.perplexityApiKey ?? ''].filter(Boolean);
+    if (isWebSearchRequest(body)) {
+      await this.webSearch(body, res, cliModel, stream, target, secrets);
+      return;
+    }
+    const routes = resolveRoutes(cliModel, target);
     if (!routes.length) {
       const mapped = anthropicErrorPayload(401, 'No OpenAI or Perplexity API key configured for this model', secrets);
       res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
@@ -401,6 +479,70 @@ export class ResponsesBridge {
     } finally {
       req.off('close', onClose);
     }
+  }
+
+  /** Answers the CLI WebSearch side query with Perplexity Search results in Anthropic server-tool blocks. */
+  private async webSearch(body: Record<string, unknown>, res: http.ServerResponse, cliModel: string, stream: boolean, target: BridgeTarget, secrets: string[]): Promise<void> {
+    const fail = (status: number, detail: string) => {
+      console.warn('bridge_upstream_error', JSON.stringify({ provider: 'perplexity', model: 'search', status, stream, detail: redact(detail, secrets).slice(0, 300) }));
+      const mapped = anthropicErrorPayload(status, detail, secrets);
+      res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(mapped.body));
+    };
+    if (!target.perplexityApiKey) return fail(401, 'Web search needs PERPLEXITY_API_KEY.');
+    const query = webSearchQuery(body);
+    if (!query) return fail(400, 'Web search query is empty.');
+    const tool = (Array.isArray(body.tools) ? body.tools as Record<string, unknown>[] : []).find(t => typeof t?.type === 'string' && String(t.type).startsWith('web_search_'));
+    let hits: SearchHit[];
+    try {
+      const r = await this.fetcher('https://api.perplexity.ai/search', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${target.perplexityApiKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify(perplexitySearchBody(query, tool)),
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!r.ok) return fail(r.status, await r.text().catch(() => `HTTP ${r.status}`));
+      const json = await r.json() as { results?: unknown };
+      hits = (Array.isArray(json.results) ? json.results : []).flatMap(x => {
+        const h = x as Record<string, unknown>;
+        return typeof h?.url === 'string' && h.url ? [{ title: String(h.title ?? h.url), url: h.url, ...(typeof h.snippet === 'string' ? { snippet: h.snippet } : {}), ...(typeof h.date === 'string' ? { date: h.date } : {}) }] : [];
+      });
+    } catch (err) {
+      return fail(503, err instanceof Error ? err.message : 'Network error');
+    }
+    target.onOutcome?.({ provider: 'perplexity', model: 'search', ok: true, status: 200 });
+    const toolId = 'srvtoolu_' + randomBytes(12).toString('hex');
+    const results = hits.map(h => ({ type: 'web_search_result', title: h.title, url: h.url, encrypted_content: '', page_age: h.date ?? null }));
+    // The CLI keeps only title and url from result blocks, so snippets travel in the text block that follows.
+    const summary = hits.length
+      ? hits.map((h, i) => `${i + 1}. ${h.title}${h.date ? ` (${h.date})` : ''}\n${h.url}\n${(h.snippet ?? '').replace(/\s+/g, ' ').trim().slice(0, 700)}`).join('\n\n')
+      : 'No results found.';
+    const content = [
+      { type: 'server_tool_use', id: toolId, name: 'web_search', input: { query } },
+      { type: 'web_search_tool_result', tool_use_id: toolId, content: results },
+      { type: 'text', text: `Search results for "${query}" (Perplexity Search):\n\n${summary}` },
+    ];
+    const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, server_tool_use: { web_search_requests: 1 } };
+    const msgId = 'msg_' + randomBytes(12).toString('hex');
+    if (!stream) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: msgId, type: 'message', role: 'assistant', model: cliModel, content, stop_reason: 'end_turn', stop_sequence: null, usage }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    const send = (ev: string, data: unknown) => { if (!res.writableEnded) res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`); };
+    send('message_start', { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: cliModel, content: [], stop_reason: null, stop_sequence: null, usage: { ...usage, server_tool_use: undefined } } });
+    send('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: toolId, name: 'web_search', input: {} } });
+    send('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ query }) } });
+    send('content_block_stop', { type: 'content_block_stop', index: 0 });
+    send('content_block_start', { type: 'content_block_start', index: 1, content_block: content[1] });
+    send('content_block_stop', { type: 'content_block_stop', index: 1 });
+    send('content_block_start', { type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } });
+    send('content_block_delta', { type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: (content[2] as { text: string }).text } });
+    send('content_block_stop', { type: 'content_block_stop', index: 2 });
+    send('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage });
+    send('message_stop', { type: 'message_stop' });
+    res.end();
   }
 
   private convertNonStreamResponse(json: Record<string, unknown>, cliModel: string, route: UpstreamRoute, target: BridgeTarget): Record<string, unknown> {
@@ -488,6 +630,7 @@ export class ResponsesBridge {
     let inputTokens = 0, outputTokens = 0, cachedTokens = 0;
     let stopReason: 'end_turn' | 'tool_use' | 'max_tokens' = 'end_turn';
     let costUsd: number | undefined;
+    let failure: { code: string; message: string } | undefined;
 
     const reader = upstreamRes.body?.getReader();
     if (!reader) {
@@ -568,6 +711,18 @@ export class ResponsesBridge {
         if (typeof r.service_tier === 'string') { /* recorded via output */ }
         const incomplete = (r.incomplete_details as { reason?: unknown } | undefined)?.reason === 'max_output_tokens';
         stopReason = hasToolUse ? 'tool_use' : incomplete ? 'max_tokens' : 'end_turn';
+      } else if (type === 'response.incomplete' && ev.response && typeof ev.response === 'object') {
+        const r = ev.response as Record<string, unknown>;
+        const usage = (r.usage ?? {}) as Record<string, unknown>;
+        inputTokens = Number(usage.input_tokens ?? 0) || inputTokens;
+        outputTokens = Number(usage.output_tokens ?? 0) || outputTokens;
+        const c = Number((usage.cost as { total_cost?: unknown } | undefined)?.total_cost);
+        if (Number.isFinite(c)) costUsd = c;
+        stopReason = 'max_tokens';
+      } else if (type === 'response.failed' || type === 'error') {
+        const r = (ev.response && typeof ev.response === 'object' ? ev.response : ev) as Record<string, unknown>;
+        const e = (r.error && typeof r.error === 'object' ? r.error : ev) as Record<string, unknown>;
+        failure = { code: String(e.code ?? e.type ?? 'server_error'), message: String(e.message ?? 'Upstream stream failed') };
       }
     };
 
@@ -596,13 +751,22 @@ export class ResponsesBridge {
           send('content_block_stop', { type: 'content_block_stop', index: tracked.index });
         }
       }
-      target.onOutcome?.({ provider: route.provider, model: route.model, ok: true, status: 200, ...(costUsd !== undefined ? { costUsd } : {}) });
-      send('message_delta', {
-        type: 'message_delta',
-        delta: { stop_reason: stopReason, stop_sequence: null },
-        usage: { input_tokens: inputTokens, output_tokens: outputTokens, cache_read_input_tokens: cachedTokens, cache_creation_input_tokens: 0, speed: serviceTierUsed },
-      });
-      send('message_stop', { type: 'message_stop' });
+      if (failure) {
+        // A provider failure after the stream started must reach the CLI as an API error, never as an empty answer.
+        const secrets = [target.openaiApiKey ?? '', target.perplexityApiKey ?? ''].filter(Boolean);
+        const status = /rate|quota|429/i.test(failure.code) ? 429 : /credit|billing|insufficient/i.test(failure.code + failure.message) ? 402 : /overload/i.test(failure.code) ? 529 : 500;
+        console.warn('bridge_upstream_error', JSON.stringify({ provider: route.provider, model: route.model, status, stream: true, midStream: true, detail: redact(failure.code + ': ' + failure.message, secrets).slice(0, 300) }));
+        target.onOutcome?.({ provider: route.provider, model: route.model, ok: false, status });
+        send('error', anthropicErrorPayload(status, failure.message, secrets).body);
+      } else {
+        target.onOutcome?.({ provider: route.provider, model: route.model, ok: true, status: 200, ...(costUsd !== undefined ? { costUsd } : {}) });
+        send('message_delta', {
+          type: 'message_delta',
+          delta: { stop_reason: stopReason, stop_sequence: null },
+          usage: { input_tokens: inputTokens, output_tokens: outputTokens, cache_read_input_tokens: cachedTokens, cache_creation_input_tokens: 0, speed: serviceTierUsed },
+        });
+        send('message_stop', { type: 'message_stop' });
+      }
       res.end();
     }
   }

@@ -4,7 +4,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig, configSecrets } from '../src/config.js';
-import { ResponsesBridge, buildResponsesRequest, resolveRoutes } from '../src/bridge.js';
+import { ResponsesBridge, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS } from '../src/bridge.js';
 import { BRAIN_MODELS, DEFAULT_BRAIN_MODEL, validSettings } from '../src/settings.js';
 import { StateStore } from '../src/state.js';
 import { Controller } from '../src/controller.js';
@@ -255,4 +255,114 @@ test('non-stream request without stream field returns JSON, omits reasoning on d
     tool_choice: 'any',
   }, pxRoute, target, false);
   assert.equal('reasoning' in pxForced, false);
+});
+
+test('bridge forwards PDF documents (message and tool result), JSON-schema output, and the 128k output cap', () => {
+  const target = { targetModel: 'anthropic/claude-opus-5-5', fast: false, effort: 'high', perplexityApiKey: 'px' };
+  const [route] = resolveRoutes('claude-opus-5-5', target);
+  const pdf = { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0xLjQK' };
+  const req = buildResponsesRequest({
+    model: 'claude-opus-5-5',
+    max_tokens: 500_000,
+    output_config: { format: { type: 'json_schema', schema: { $schema: 'x', type: 'object', properties: { ok: { type: 'boolean' } } } } },
+    messages: [
+      { role: 'user', content: [{ type: 'document', title: 'bill', source: pdf }, { type: 'text', text: 'Read it' }] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_r', name: 'Read', input: { file_path: 'a.pdf' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_r', content: [{ type: 'document', source: pdf }] }] },
+    ],
+  }, route, target, false);
+  assert.equal(req.max_output_tokens, MAX_OUTPUT_TOKENS);
+  assert.deepEqual(req.text, { format: { type: 'json_schema', name: 'output', schema: { type: 'object', properties: { ok: { type: 'boolean' } } }, strict: false } });
+  const input = req.input as { type: string; role?: string; output?: string; content?: Record<string, unknown>[] }[];
+  assert.deepEqual(input[0].content![0], { type: 'input_file', filename: 'bill.pdf', file_data: 'data:application/pdf;base64,JVBERi0xLjQK' });
+  const out = input.find(i => i.type === 'function_call_output')!;
+  assert.equal(out.output, 'Attached below as a separate message.');
+  const attached = input.at(-1)!;
+  assert.equal(attached.role, 'user');
+  assert.equal(attached.content![0].text, 'File(s) returned by the tool above:');
+  assert.equal(attached.content![1].type, 'input_file');
+  assert.equal(documentPart({ type: 'document', title: 'notes', source: { type: 'text', media_type: 'text/plain', data: 'hello' } })?.text, 'Document: notes\nhello');
+});
+
+test('bridge answers the CLI WebSearch side query with Perplexity Search and never sends server tools upstream', async t => {
+  const calls: { url: string; body: Record<string, unknown> }[] = [];
+  const bridge = new ResponsesBridge(async (url, init) => {
+    calls.push({ url: String(url), body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+    return new Response(JSON.stringify({ id: 's1', results: [
+      { title: 'Qwen4 blog', url: 'https://huggingface.co/blog/qwen4', snippet: 'Qwen4 35B A3B released', date: '2026-12-04' },
+      { title: 'No url' },
+    ] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  const baseUrl = await bridge.start();
+  t.after(() => bridge.stop());
+  const reg = bridge.register({ targetModel: 'anthropic/claude-opus-5-5', fast: false, effort: 'high', perplexityApiKey: 'px' });
+  t.after(() => reg.release());
+  const body = {
+    model: 'claude-opus-5-5', stream: true, max_tokens: 4096,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Perform a web search for the query: qwen4 release' }] }],
+    tools: [{ type: 'web_search_20250305', name: 'web_search', blocked_domains: ['spam.example'], max_uses: 8 }],
+    tool_choice: { type: 'tool', name: 'web_search' },
+  };
+  const res = await fetch(`${baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': reg.key, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://api.perplexity.ai/search');
+  assert.deepEqual(calls[0].body, { query: 'qwen4 release', max_results: 10, search_domain_filter: ['-spam.example'] });
+  assert.match(text, /"type":"server_tool_use"/);
+  assert.match(text, /"type":"web_search_tool_result"/);
+  assert.match(text, /"url":"https:\/\/huggingface.co\/blog\/qwen4"/);
+  assert.match(text, /Qwen4 35B A3B released/);
+  assert.equal(text.includes('No url'), false);
+
+  // A normal request that merely lists a server tool next to function tools drops the server tool.
+  const target = { targetModel: 'gpt-6.2-sol', fast: false, effort: 'high', openaiApiKey: 'oa' };
+  const [oaRoute] = resolveRoutes('claude-opus-5-5', target);
+  const req = buildResponsesRequest({ model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'web_fetch_20250910', name: 'web_fetch' }, { name: 'Bash', input_schema: { type: 'object', properties: {} } }] }, oaRoute, target, true);
+  assert.deepEqual((req.tools as { name: string }[]).map(x => x.name), ['Bash']);
+});
+
+test('bridge turns a mid-stream provider failure into an Anthropic error event and response.incomplete into max_tokens', async t => {
+  let mode = 'failed';
+  const bridge = new ResponsesBridge(async () => {
+    const events = mode === 'failed'
+      ? [{ type: 'response.output_text.delta', delta: 'Hal' }, { type: 'response.failed', response: { status: 'failed', error: { code: 'server_error', message: 'boom pplx-abcdefghijklmnopqrstuvwxyz' } } }]
+      : [{ type: 'response.output_text.delta', delta: 'Long' }, { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, usage: { input_tokens: 5, output_tokens: 9 } } }];
+    return new Response(events.map(e => 'data: ' + JSON.stringify(e)).join('\n\n') + '\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+  const warns: unknown[][] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warns.push(args); };
+  t.after(() => { console.warn = origWarn; });
+  const baseUrl = await bridge.start();
+  t.after(() => bridge.stop());
+  const outcomes: boolean[] = [];
+  const reg = bridge.register({ targetModel: 'anthropic/claude-opus-5-5', fast: false, effort: 'high', perplexityApiKey: 'pplx-abcdefghijklmnopqrstuvwxyz', onOutcome: o => outcomes.push(o.ok) });
+  t.after(() => reg.release());
+  const post = () => fetch(`${baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': reg.key, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-opus-5-5', stream: true, max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] }) });
+  const failed = await (await post()).text();
+  assert.match(failed, /event: error\ndata: \{"type":"error","error":\{"type":"api_error"/);
+  assert.equal(failed.includes('message_stop'), false);
+  assert.equal(failed.includes('pplx-abcdefghijklmnopqrstuvwxyz'), false);
+  assert.deepEqual(outcomes, [false]);
+  assert.equal(warns.length, 1);
+  mode = 'incomplete';
+  const incomplete = await (await post()).text();
+  assert.match(incomplete, /"stop_reason":"max_tokens"/);
+  assert.match(incomplete, /"output_tokens":9/);
+});
+
+test('bridge mode resumes the same chat when /model switches between OpenAI and Perplexity credentials', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tg-bridge-resume-'));
+  const store = await StateStore.open(path.join(dir, 'state.json'));
+  const cfg = loadConfig({ ...baseEnv, DATA_DIR: dir });
+  const pool = new KeyPool(cfg, store, async () => ({ ok: true }));
+  const seen: (string | undefined)[] = [];
+  const runner: Runner = { async run(req, emit) { seen.push(req.session); await emit({ type: 'session', id: req.session ?? 'chat-1' }); return { text: 'OK', session: req.session ?? 'chat-1', cumulativeCost: 0 }; } };
+  const resilient = new ResilientRunner(cfg, store, () => runner, 0, pool);
+  const abort = new AbortController();
+  await resilient.run({ prompt: 'one', cwd: dir, settings: { model: 'anthropic/claude-opus-5-5', effort: 'high', fast: false } }, () => {}, abort);
+  await resilient.run({ prompt: 'two', cwd: dir, session: 'chat-1', resumeContext: 'old', settings: { model: 'gpt-6.2-sol', effort: 'high', fast: false } }, () => {}, abort);
+  await resilient.run({ prompt: 'three', cwd: dir, session: 'chat-1', resumeContext: 'old', settings: { model: 'anthropic/claude-opus-5-5', effort: 'high', fast: false } }, () => {}, abort);
+  assert.deepEqual(seen, [undefined, 'chat-1', 'chat-1']);
 });
