@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
+import { redact } from './safety.js';
 import { isOpenAiBrainModel, supportsFast, supportsReasoningEffort } from './settings.js';
 
 export interface BridgeTarget {
@@ -178,9 +179,10 @@ export function buildResponsesRequest(
   if (instructions) payload.instructions = instructions;
   if (tools.length) payload.tools = tools;
   if (toolChoice !== undefined && tools.length) payload.tool_choice = toolChoice;
-  if (supportsReasoningEffort(route.model)) {
-    const effort = thinkingDisabled ? 'low' : reqEffort;
-    if (effort) payload.reasoning = { effort };
+  const forcedTool = toolChoice === 'required' || (!!toolChoice && typeof toolChoice === 'object');
+  const skipReasoning = thinkingDisabled || (forcedTool && !route.isOpenAiFamily);
+  if (supportsReasoningEffort(route.model) && !skipReasoning && reqEffort) {
+    payload.reasoning = { effort: reqEffort };
   }
   if (target.fast && route.isOpenAiFamily && supportsFast(target.targetModel)) {
     payload.service_tier = 'fast';
@@ -188,8 +190,8 @@ export function buildResponsesRequest(
   return payload;
 }
 
-function anthropicErrorPayload(status: number, detail: string): { httpStatus: number; body: Record<string, unknown> } {
-  const safe = detail.replace(/sk-[A-Za-z0-9_-]+|pplx-[A-Za-z0-9_-]+/g, '[REDACTED]').slice(0, 260);
+function anthropicErrorPayload(status: number, detail: string, secrets: string[] = []): { httpStatus: number; body: Record<string, unknown> } {
+  const safe = redact(detail, secrets).slice(0, 260);
   if (status === 401) return { httpStatus: 401, body: { type: 'error', error: { type: 'authentication_error', message: safe || 'Invalid API key' } } };
   if (status === 402 || /insufficient.*credit|credit.*low|billing/i.test(safe)) {
     return { httpStatus: 400, body: { type: 'error', error: { type: 'invalid_request_error', message: 'Your credit balance is too low to access the API.' } } };
@@ -328,10 +330,11 @@ export class ResponsesBridge {
 
     const body = await this.readJson(req);
     const cliModel = String(body.model ?? 'claude-opus-5-5');
-    const stream = body.stream !== false;
+    const stream = body.stream === true;
     const routes = resolveRoutes(cliModel, target);
+    const secrets = [target.openaiApiKey ?? '', target.perplexityApiKey ?? ''].filter(Boolean);
     if (!routes.length) {
-      const mapped = anthropicErrorPayload(401, 'No OpenAI or Perplexity API key configured for this model');
+      const mapped = anthropicErrorPayload(401, 'No OpenAI or Perplexity API key configured for this model', secrets);
       res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
       res.end(JSON.stringify(mapped.body));
       return;
@@ -361,6 +364,10 @@ export class ResponsesBridge {
         } catch (err) {
           lastStatus = 503;
           lastDetail = err instanceof Error ? err.message : 'Network error';
+          console.warn('bridge_upstream_error', JSON.stringify({
+            provider: route.provider, model: route.model, status: 0, stream,
+            detail: redact(lastDetail, secrets).slice(0, 300),
+          }));
           target.onOutcome?.({ provider: route.provider, model: route.model, ok: false, status: 0 });
           continue;
         }
@@ -368,6 +375,10 @@ export class ResponsesBridge {
         if (!upstreamRes.ok) {
           lastStatus = upstreamRes.status;
           lastDetail = await upstreamRes.text().catch(() => `HTTP ${upstreamRes.status}`);
+          console.warn('bridge_upstream_error', JSON.stringify({
+            provider: route.provider, model: route.model, status: upstreamRes.status, stream,
+            detail: redact(lastDetail, secrets).slice(0, 300),
+          }));
           target.onOutcome?.({ provider: route.provider, model: route.model, ok: false, status: upstreamRes.status });
           continue;
         }
@@ -384,7 +395,7 @@ export class ResponsesBridge {
         return;
       }
 
-      const mapped = anthropicErrorPayload(lastStatus, lastDetail);
+      const mapped = anthropicErrorPayload(lastStatus, lastDetail, secrets);
       res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
       res.end(JSON.stringify(mapped.body));
     } finally {

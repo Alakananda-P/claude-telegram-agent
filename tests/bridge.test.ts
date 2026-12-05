@@ -173,3 +173,86 @@ test('Controller /model menu lists all 14 OpenAI + Perplexity models, handles se
   assert.equal(calls[0].settings?.model, 'google/gemini-4-hydrogen');
   assert.equal(calls[0].settings?.fast, false);
 });
+
+test('non-stream request without stream field returns JSON, omits reasoning on disabled thinking or Perplexity forced tool, and logs redacted upstream errors', async t => {
+  const seenBodies: Record<string, unknown>[] = [];
+  const warns: unknown[][] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warns.push(args); };
+  t.after(() => { console.warn = origWarn; });
+
+  let callCount = 0;
+  const bridge = new ResponsesBridge(async (_url, init) => {
+    callCount++;
+    seenBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    if (callCount === 1) {
+      return new Response(JSON.stringify({ error: { message: 'Bad request with pplx-secretkey123456789012345' } }), { status: 400 });
+    }
+    return new Response(JSON.stringify({
+      id: 'resp_nonstream_1',
+      status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: '{"allow":true}' }] }],
+      usage: { input_tokens: 15, output_tokens: 4 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  const baseUrl = await bridge.start();
+  t.after(() => bridge.stop());
+
+  const reg = bridge.register({
+    targetModel: 'anthropic/claude-opus-5-5',
+    fast: false,
+    effort: 'high',
+    perplexityApiKey: 'pplx-secretkey123456789012345',
+  });
+  t.after(() => reg.release());
+
+  const schema = { $schema: 'http://json-schema.org/draft-07/schema#', type: 'object', properties: { allow: { type: 'boolean' } } };
+  const payload = {
+    model: 'claude-opus-5-5',
+    messages: [{ role: 'user', content: 'Check safety' }],
+    tools: [{ name: 'classify', input_schema: schema }],
+    tool_choice: { type: 'tool', name: 'classify' },
+    thinking: { type: 'disabled' },
+    max_tokens: 64,
+  };
+
+  // Call 1: upstream returns 400 -> verify redacted bridge_upstream_error warning
+  const errRes = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'x-api-key': reg.key, 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(errRes.status, 400);
+  assert.equal(warns.length, 1);
+  assert.equal(warns[0][0], 'bridge_upstream_error');
+  const warnText = String(warns[0][1]);
+  assert.equal(warnText.includes('pplx-secretkey'), false);
+  assert.match(warnText, /\[REDACTED\]/);
+
+  // Call 2: upstream succeeds -> verify JSON (non-SSE), no reasoning, stream=false
+  const okRes = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'x-api-key': reg.key, 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(okRes.status, 200);
+  assert.match(okRes.headers.get('content-type') ?? '', /^application\/json/);
+  const json = await okRes.json() as { type: string; content: { type: string; text?: string }[] };
+  assert.equal(json.type, 'message');
+  assert.equal(json.content[0].text, '{"allow":true}');
+
+  const upstream = seenBodies[1];
+  assert.equal(upstream.stream, false);
+  assert.equal('reasoning' in upstream, false);
+
+  // Also check Perplexity forced tool without thinking:disabled skips reasoning
+  const target = { targetModel: 'anthropic/claude-opus-5-5', fast: false, effort: 'high', perplexityApiKey: 'px' };
+  const [pxRoute] = resolveRoutes('claude-opus-5-5', target);
+  const pxForced = buildResponsesRequest({
+    model: 'claude-opus-5-5',
+    messages: [{ role: 'user', content: 'Classify' }],
+    tools: [{ name: 'classify', input_schema: { type: 'object' } }],
+    tool_choice: 'any',
+  }, pxRoute, target, false);
+  assert.equal('reasoning' in pxForced, false);
+});
