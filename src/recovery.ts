@@ -27,7 +27,10 @@ export class ResilientRunner implements Runner {
         const perplexity = available.find(c => c.kind === 'perplexity');
         available = openai ? [openai] : perplexity ? [perplexity] : [];
       } else {
-        available = available.filter(c => c.kind === 'perplexity').slice(0, 1);
+        // Perplexity-only model: with Perplexity out (no credit, rejected, missing) the bridge's OpenAI failover runs it.
+        const perplexity = available.find(c => c.kind === 'perplexity');
+        const openai = available.find(c => c.kind === 'openai');
+        available = perplexity ? [perplexity] : openai ? [openai] : [];
       }
     }
     if (!available.length) throw new AgentApiError('credentials_exhausted', 'No eligible API key remains. Automatic rechecks will detect recovery. Tasks and files are preserved; see /keys.');
@@ -46,7 +49,12 @@ export class ResilientRunner implements Runner {
         let result;
         try {
           const baseCfg = this.pool.configFor(credential);
-          const attemptCfg = bridgeMode && !available.some(c => c.kind === 'openai') ? { ...baseCfg, openaiApiKey: undefined } : baseCfg;
+          // OpenAI-family models keep the OpenAI key only when it is usable. Perplexity-only models always keep it for the
+          // bridge failover, and drop the Perplexity key when that credential is out, so the bridge goes straight to OpenAI.
+          const attemptCfg = !bridgeMode ? baseCfg
+            : isOpenAiBrainModel(request.settings?.model ?? this.config.model)
+              ? (credential.kind === 'openai' ? baseCfg : { ...baseCfg, openaiApiKey: undefined })
+              : (credential.kind === 'openai' ? { ...baseCfg, perplexityApiKey: undefined } : baseCfg);
           result = await this.factory(attemptCfg).run(current, async event => {
             if (event.type === 'effect') effects = true;
             if (event.type === 'session') { d.sessionCredentials![event.id] = credential.id; await this.store.save(); }

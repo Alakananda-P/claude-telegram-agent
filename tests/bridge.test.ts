@@ -4,7 +4,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig, configSecrets } from '../src/config.js';
-import { ResponsesBridge, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS, OPENAI_SEARCH_MODEL, parseOpenAiSearch, anthropicUsage, isContextOverflow } from '../src/bridge.js';
+import { ResponsesBridge, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS, OPENAI_SEARCH_MODEL, parseOpenAiSearch, anthropicUsage, isContextOverflow, FAILOVER_MODEL, failoverWorthy } from '../src/bridge.js';
 import { BRAIN_MODELS, DEFAULT_BRAIN_MODEL, validSettings } from '../src/settings.js';
 import { StateStore } from '../src/state.js';
 import { Controller } from '../src/controller.js';
@@ -436,4 +436,65 @@ test('bridge reports a context overflow in Anthropic wording so the CLI compacts
   const json = await res.json() as { error: { type: string; message: string } };
   assert.equal(json.error.type, 'invalid_request_error');
   assert.match(json.error.message, /^prompt is too long: \d+ tokens > \d+ maximum$/);
+});
+
+test('Perplexity-only models fail over to GPT 6.2 Sol on OpenAI when Perplexity is out, but never on a plain bad request', async t => {
+  const target = { targetModel: 'google/gemini-4-hydrogen', fast: false, effort: 'high', openaiApiKey: 'oa', perplexityApiKey: 'px' };
+  const routes = resolveRoutes('claude-opus-5-5', target);
+  assert.deepEqual(routes.map(r => [r.provider, r.model, !!r.failover]), [['perplexity', 'google/gemini-4-hydrogen', false], ['openai', FAILOVER_MODEL, true]]);
+  assert.equal(failoverWorthy(402, ''), true);
+  assert.equal(failoverWorthy(400, '{"error":"insufficient credits"}'), true);
+  assert.equal(failoverWorthy(503, ''), true);
+  assert.equal(failoverWorthy(400, '{"error":"invalid request"}'), false);
+
+  let pplxStatus = 402;
+  const seen: string[] = [];
+  const bridge = new ResponsesBridge(async (url, init) => {
+    const b = JSON.parse(String(init?.body)) as { model: string };
+    seen.push(`${String(url).includes('openai') ? 'openai' : 'perplexity'}:${b.model}`);
+    if (String(url).includes('perplexity')) return new Response('{"error":{"message":"x"}}', { status: pplxStatus });
+    return new Response(JSON.stringify({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'from gpt' }] }], usage: { input_tokens: 3, output_tokens: 2 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  const warns: unknown[][] = []; const ow = console.warn; console.warn = (...a: unknown[]) => { warns.push(a); }; t.after(() => { console.warn = ow; });
+  const baseUrl = await bridge.start(); t.after(() => bridge.stop());
+  const failovers: { from: string; to: string; status: number }[] = [];
+  const post = async (tg: typeof target) => {
+    const reg = bridge.register({ ...tg, onFailover: f => failovers.push(f) });
+    try {
+      const r = await fetch(`${baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': reg.key, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] }) });
+      return { status: r.status, json: await r.json() as { content?: { text: string }[] } };
+    } finally { reg.release(); }
+  };
+  const out = await post(target);
+  assert.equal(out.status, 200);
+  assert.equal(out.json.content![0].text, 'from gpt');
+  assert.deepEqual(seen, ['perplexity:google/gemini-4-hydrogen', 'openai:gpt-6.2-sol']);
+  assert.deepEqual(failovers, [{ from: 'google/gemini-4-hydrogen', to: 'gpt-6.2-sol', status: 402 }]);
+  assert.ok(warns.some(w => w[0] === 'bridge_failover'));
+
+  seen.length = 0; failovers.length = 0; pplxStatus = 400;
+  const bad = await post(target);
+  assert.equal(bad.status, 400);
+  assert.deepEqual(seen, ['perplexity:google/gemini-4-hydrogen']);
+  assert.deepEqual(failovers, []);
+
+  seen.length = 0;
+  const noPplx = await post({ ...target, perplexityApiKey: undefined as unknown as string });
+  assert.equal(noPplx.status, 200);
+  assert.deepEqual(seen, ['openai:gpt-6.2-sol']);
+  assert.equal((failovers as { status: number }[])[0].status, 0);
+});
+
+test('runner uses the OpenAI credential for a Perplexity model when the Perplexity key is out of credit', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tg-bridge-failover-'));
+  const store = await StateStore.open(path.join(dir, 'state.json'));
+  const cfg = loadConfig({ ...baseEnv, DATA_DIR: dir });
+  const pool = new KeyPool(cfg, store, async () => ({ ok: true }));
+  const pplx = pool.list().find(k => k.label === 'Perplexity')!;
+  await pool.failure(pplx.id, 'billing_error');
+  const configs: { openai?: string; perplexity?: string }[] = [];
+  const runner: Runner = { async run() { return { text: 'OK', session: 's', cumulativeCost: 0 }; } };
+  const resilient = new ResilientRunner(cfg, store, c => { configs.push({ openai: c.openaiApiKey, perplexity: c.perplexityApiKey }); return runner; }, 0, pool);
+  await resilient.run({ prompt: 'hi', cwd: dir, settings: { model: 'anthropic/claude-opus-5-5', effort: 'high', fast: false } }, () => {}, new AbortController());
+  assert.deepEqual(configs, [{ openai: baseEnv.OPENAI_API_KEY, perplexity: undefined }]);
 });

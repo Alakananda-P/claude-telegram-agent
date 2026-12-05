@@ -3,7 +3,8 @@ import { query, type Options, type SDKMessage, type SDKUserMessage } from '@anth
 import { SteeringInput } from './steering.js';
 import { configSecrets, type Config } from './config.js';
 import { workspaceServer, AUTO_WORKSPACE_TOOL_NAMES, type WorkspaceContext } from './workspace-tools.js';
-import { claudeSettings, cliModelFor, effectiveSettings, settingsLabel, type AgentSettings } from './settings.js';
+import type { BridgeTarget } from './bridge.js';
+import { modelLabel, claudeSettings, cliModelFor, effectiveSettings, settingsLabel, type AgentSettings } from './settings.js';
 import { SharedMemory } from './memory.js';
 import { SessionCatalog, SESSION_TOOL_NAMES, sessionServer } from './sessions.js';
 import { MEMORY_TOOL_NAMES, memoryServer } from './memory-tools.js';
@@ -102,12 +103,12 @@ export function agentEnvironment(config: Config): Record<string, string | undefi
     CLAUDE_CODE_RESUME_INTERRUPTED_TURN: '0' };
 }
 
-export function bridgeEnvironment(config: Config, targetModel: string, fast: boolean, effort: string): { env: Record<string, string | undefined>; release: () => void } {
+export function bridgeEnvironment(config: Config, targetModel: string, fast: boolean, effort: string, onFailover?: BridgeTarget['onFailover']): { env: Record<string, string | undefined>; release: () => void } {
   const base = agentEnvironment(config);
   if (config.apiKey || config.oauthToken || !config.bridge) {
     return { env: base, release: () => {} };
   }
-  const reg = config.bridge.register({ targetModel, fast, effort, openaiApiKey: config.openaiApiKey, perplexityApiKey: config.perplexityApiKey });
+  const reg = config.bridge.register({ targetModel, fast, effort, openaiApiKey: config.openaiApiKey, perplexityApiKey: config.perplexityApiKey, ...(onFailover ? { onFailover } : {}) });
   return {
     env: {
       ...base,
@@ -134,7 +135,12 @@ export class ClaudeRunner implements Runner {
     // A non-Claude model id never reaches the SDK: it runs the configured default Claude model.
     const selected = claudeSettings(request.settings ?? effectiveSettings(this.config), { model: this.config.model });
     const cliModel = cliModelFor(selected.model);
-    const bridge = bridgeEnvironment(this.config, selected.model, selected.fast, selected.effort);
+    let failoverNoticed = false;
+    const bridge = bridgeEnvironment(this.config, selected.model, selected.fast, selected.effort, info => {
+      if (failoverNoticed) return;
+      failoverNoticed = true;
+      void Promise.resolve(emit({ type: 'notice', text: `Perplexity is not answering right now (${info.status ? 'HTTP ' + info.status : 'no Perplexity key available'}), so ${modelLabel(info.from)} is running on ${modelLabel(info.to)} through OpenAI for now. It switches back automatically when Perplexity works again.` })).catch(() => {});
+    });
     const memory = new SharedMemory(this.config.dataDir, configSecrets(this.config));
     const memoryText = request.memoryEnabled === false ? '' : await memory.context(request.prompt);
     const memoryPrompt = request.memoryEnabled === false

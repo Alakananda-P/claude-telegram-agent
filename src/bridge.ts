@@ -10,6 +10,8 @@ export interface BridgeTarget {
   openaiApiKey?: string;
   perplexityApiKey?: string;
   onOutcome?: (info: { provider: 'openai' | 'perplexity'; model: string; ok: boolean; status: number; costUsd?: number }) => void;
+  /** Called once per request when a Perplexity model is answered by the OpenAI failover model instead. */
+  onFailover?: (info: { from: string; to: string; status: number }) => void;
 }
 
 interface UpstreamRoute {
@@ -18,6 +20,18 @@ interface UpstreamRoute {
   apiKey: string;
   model: string;
   isOpenAiFamily: boolean;
+  /** OpenAI stand-in for a Perplexity-only model; used only when Perplexity itself is down or out of credit. */
+  failover?: boolean;
+}
+
+/** OpenAI model that stands in for Perplexity-only models (Claude, Gemini, Kimi...) during a Perplexity outage. */
+export const FAILOVER_MODEL = 'gpt-6.2-sol';
+
+/** Upstream answers that mean the provider (not the request) is failing: worth the OpenAI failover. A plain 400
+ * (bad request, context overflow) is never failed over, because the same request would fail there too. */
+export function failoverWorthy(status: number, detail: string): boolean {
+  if (status === 0 || status === 401 || status === 402 || status === 403 || status === 408 || status === 429 || status >= 500) return true;
+  return /insufficient.*credit|credit.*(?:low|exhausted)|billing|quota/i.test(detail);
 }
 
 const BRIDGE_KEY_PREFIX = 'sk-ant-api03-bridge-';
@@ -371,6 +385,9 @@ export function resolveRoutes(requestedCliModel: string, target: BridgeTarget): 
   if (target.perplexityApiKey) {
     routes.push({ provider: 'perplexity', url: 'https://api.perplexity.ai/v1/responses', apiKey: target.perplexityApiKey, model: m, isOpenAiFamily: m.startsWith('openai/') });
   }
+  if (target.openaiApiKey) {
+    routes.push({ provider: 'openai', url: 'https://api.openai.com/v1/responses', apiKey: target.openaiApiKey, model: FAILOVER_MODEL, isOpenAiFamily: true, failover: true });
+  }
   return routes;
 }
 
@@ -494,7 +511,14 @@ export class ResponsesBridge {
     const estimated = approxTokens(body.messages) + approxTokens(body.system) + approxTokens(body.tools);
 
     try {
+      let attempted = false;
       for (const route of routes) {
+        if (route.failover) {
+          if (attempted && !failoverWorthy(lastStatus, lastDetail)) break;
+          console.warn('bridge_failover', JSON.stringify({ from: target.targetModel, to: route.model, status: attempted ? lastStatus : 'no_perplexity_key' }));
+          try { target.onFailover?.({ from: target.targetModel, to: route.model, status: attempted ? lastStatus : 0 }); } catch { /* notice only */ }
+        }
+        attempted = true;
         const upstreamBody = buildResponsesRequest(body, route, target, stream);
         let upstreamRes: Response;
         try {
