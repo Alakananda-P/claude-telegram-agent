@@ -321,6 +321,27 @@ function anthropicErrorPayload(status: number, detail: string, secrets: string[]
   return { httpStatus: status || 400, body: { type: 'error', error: { type: 'invalid_request_error', message: safe || 'Invalid request' } } };
 }
 
+/** Anthropic usage counts from a Responses usage object. Responses `input_tokens` INCLUDES cached and cache-write
+ * tokens; Anthropic `input_tokens` excludes both, so the CLI would otherwise price cached tokens twice (5 Dec 2026 probe). */
+export function anthropicUsage(usage: Record<string, unknown>): { input: number; output: number; cacheRead: number; cacheWrite: number } {
+  const details = (usage.input_tokens_details ?? {}) as Record<string, unknown>;
+  const total = Number(usage.input_tokens ?? 0) || 0;
+  const cacheRead = Number(details.cache_read_input_tokens ?? details.cached_tokens ?? 0) || 0;
+  const cacheWrite = Number(details.cache_creation_input_tokens ?? details.cache_write_tokens ?? 0) || 0;
+  return { input: Math.max(0, total - cacheRead - cacheWrite), output: Number(usage.output_tokens ?? 0) || 0, cacheRead, cacheWrite };
+}
+
+/** Rough token estimate of a request body (about 4 characters per token). */
+export function approxTokens(body: unknown): number { return Math.ceil(JSON.stringify(body ?? '').length / 4); }
+
+/** True when an upstream 400 means the context window overflowed. OpenAI says context_length_exceeded; Perplexity
+ * only answers a bare "invalid request", so a large request (over 150k estimated tokens) is treated the same way. */
+export function isContextOverflow(status: number, detail: string, provider: 'openai' | 'perplexity', estimatedTokens: number): boolean {
+  if (status !== 400 && status !== 413) return false;
+  if (/context_length_exceeded|context window|maximum context|too many tokens|prompt is too long/i.test(detail)) return true;
+  return provider === 'perplexity' && estimatedTokens > 150_000 && /invalid request/i.test(detail);
+}
+
 export function resolveRoutes(requestedCliModel: string, target: BridgeTarget): UpstreamRoute[] {
   const isInternalHaiku = /^claude-haiku-/i.test(requestedCliModel) && !/haiku/i.test(target.targetModel);
   if (isInternalHaiku) {
@@ -469,6 +490,8 @@ export class ResponsesBridge {
 
     let lastStatus = 500;
     let lastDetail = 'Upstream request failed';
+    let overflow = false;
+    const estimated = approxTokens(body.messages) + approxTokens(body.system) + approxTokens(body.tools);
 
     try {
       for (const route of routes) {
@@ -503,6 +526,7 @@ export class ResponsesBridge {
             detail: redact(lastDetail, secrets).slice(0, 300),
           }));
           target.onOutcome?.({ provider: route.provider, model: route.model, ok: false, status: upstreamRes.status });
+          if (isContextOverflow(upstreamRes.status, lastDetail, route.provider, estimated)) overflow = true;
           continue;
         }
 
@@ -518,6 +542,12 @@ export class ResponsesBridge {
         return;
       }
 
+      if (overflow) {
+        // Anthropic's exact wording makes the CLI compact the conversation and retry instead of failing the task.
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `prompt is too long: ${estimated} tokens > ${Math.max(1, estimated - 1)} maximum` } }));
+        return;
+      }
       const mapped = anthropicErrorPayload(lastStatus, lastDetail, secrets);
       res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
       res.end(JSON.stringify(mapped.body));
@@ -658,9 +688,7 @@ export class ResponsesBridge {
     }
     if (!content.length) content.push({ type: 'text', text: '' });
     const usage = (json.usage ?? {}) as Record<string, unknown>;
-    const inTok = Number(usage.input_tokens ?? 0) || 0;
-    const outTok = Number(usage.output_tokens ?? 0) || 0;
-    const cachedTok = Number((usage.input_tokens_details as { cached_tokens?: unknown } | undefined)?.cached_tokens ?? 0) || 0;
+    const u = anthropicUsage(usage);
     const costUsd = Number((usage.cost as { total_cost?: unknown } | undefined)?.total_cost);
     target.onOutcome?.({ provider: route.provider, model: route.model, ok: true, status: 200, ...(Number.isFinite(costUsd) ? { costUsd } : {}) });
     const incomplete = (json.incomplete_details as { reason?: unknown } | undefined)?.reason === 'max_output_tokens';
@@ -672,7 +700,7 @@ export class ResponsesBridge {
       content,
       stop_reason: hasToolUse ? 'tool_use' : incomplete ? 'max_tokens' : 'end_turn',
       stop_sequence: null,
-      usage: { input_tokens: inTok, output_tokens: outTok, cache_read_input_tokens: cachedTok, cache_creation_input_tokens: 0 },
+      usage: { input_tokens: u.input, output_tokens: u.output, cache_read_input_tokens: u.cacheRead, cache_creation_input_tokens: u.cacheWrite },
     };
   }
 
@@ -713,7 +741,7 @@ export class ResponsesBridge {
       return openTextIndex;
     };
 
-    let inputTokens = 0, outputTokens = 0, cachedTokens = 0;
+    let inputTokens = 0, outputTokens = 0, cachedTokens = 0, cacheWriteTokens = 0;
     let stopReason: 'end_turn' | 'tool_use' | 'max_tokens' = 'end_turn';
     let costUsd: number | undefined;
     let failure: { code: string; message: string } | undefined;
@@ -789,9 +817,7 @@ export class ResponsesBridge {
       } else if (type === 'response.completed' && ev.response && typeof ev.response === 'object') {
         const r = ev.response as Record<string, unknown>;
         const usage = (r.usage ?? {}) as Record<string, unknown>;
-        inputTokens = Number(usage.input_tokens ?? 0) || 0;
-        outputTokens = Number(usage.output_tokens ?? 0) || 0;
-        cachedTokens = Number((usage.input_tokens_details as { cached_tokens?: unknown } | undefined)?.cached_tokens ?? 0) || 0;
+        ({ input: inputTokens, output: outputTokens, cacheRead: cachedTokens, cacheWrite: cacheWriteTokens } = anthropicUsage(usage));
         const c = Number((usage.cost as { total_cost?: unknown } | undefined)?.total_cost);
         if (Number.isFinite(c)) costUsd = c;
         if (typeof r.service_tier === 'string') { /* recorded via output */ }
@@ -800,8 +826,7 @@ export class ResponsesBridge {
       } else if (type === 'response.incomplete' && ev.response && typeof ev.response === 'object') {
         const r = ev.response as Record<string, unknown>;
         const usage = (r.usage ?? {}) as Record<string, unknown>;
-        inputTokens = Number(usage.input_tokens ?? 0) || inputTokens;
-        outputTokens = Number(usage.output_tokens ?? 0) || outputTokens;
+        if (Object.keys(usage).length) ({ input: inputTokens, output: outputTokens, cacheRead: cachedTokens, cacheWrite: cacheWriteTokens } = anthropicUsage(usage));
         const c = Number((usage.cost as { total_cost?: unknown } | undefined)?.total_cost);
         if (Number.isFinite(c)) costUsd = c;
         stopReason = 'max_tokens';
@@ -849,7 +874,7 @@ export class ResponsesBridge {
         send('message_delta', {
           type: 'message_delta',
           delta: { stop_reason: stopReason, stop_sequence: null },
-          usage: { input_tokens: inputTokens, output_tokens: outputTokens, cache_read_input_tokens: cachedTokens, cache_creation_input_tokens: 0, speed: serviceTierUsed },
+          usage: { input_tokens: inputTokens, output_tokens: outputTokens, cache_read_input_tokens: cachedTokens, cache_creation_input_tokens: cacheWriteTokens, speed: serviceTierUsed },
         });
         send('message_stop', { type: 'message_stop' });
       }

@@ -4,7 +4,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig, configSecrets } from '../src/config.js';
-import { ResponsesBridge, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS, OPENAI_SEARCH_MODEL, parseOpenAiSearch } from '../src/bridge.js';
+import { ResponsesBridge, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS, OPENAI_SEARCH_MODEL, parseOpenAiSearch, anthropicUsage, isContextOverflow } from '../src/bridge.js';
 import { BRAIN_MODELS, DEFAULT_BRAIN_MODEL, validSettings } from '../src/settings.js';
 import { StateStore } from '../src/state.js';
 import { Controller } from '../src/controller.js';
@@ -413,4 +413,27 @@ test('bridge WebSearch falls back to OpenAI web_search when Perplexity is missin
   const none = await search({ targetModel: 'anthropic/claude-opus-5-5', fast: false, effort: 'high' });
   assert.equal(none.status, 401);
   assert.deepEqual(parseOpenAiSearch({}).hits, []);
+});
+
+test('bridge usage never double-counts cached tokens (Responses input_tokens includes cache reads and writes)', () => {
+  assert.deepEqual(anthropicUsage({ input_tokens: 12539, output_tokens: 4, input_tokens_details: { cache_creation_input_tokens: 0, cache_read_input_tokens: 12535, cached_tokens: 12535 } }), { input: 4, output: 4, cacheRead: 12535, cacheWrite: 0 });
+  assert.deepEqual(anthropicUsage({ input_tokens: 12539, output_tokens: 4, input_tokens_details: { cache_creation_input_tokens: 12535, cache_read_input_tokens: 0, cached_tokens: 0 } }), { input: 4, output: 4, cacheRead: 0, cacheWrite: 12535 });
+  assert.deepEqual(anthropicUsage({ input_tokens: 7513, output_tokens: 5, input_tokens_details: { cached_tokens: 7000, cache_write_tokens: 0 } }), { input: 513, output: 5, cacheRead: 7000, cacheWrite: 0 });
+  assert.deepEqual(anthropicUsage({}), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+});
+
+test('bridge reports a context overflow in Anthropic wording so the CLI compacts and retries', async t => {
+  assert.equal(isContextOverflow(400, '{"error":{"code":"context_length_exceeded"}}', 'openai', 10), true);
+  assert.equal(isContextOverflow(400, '{"error":{"message":"invalid request"}}', 'perplexity', 200_000), true);
+  assert.equal(isContextOverflow(400, '{"error":{"message":"invalid request"}}', 'perplexity', 5_000), false);
+  assert.equal(isContextOverflow(429, 'context_length_exceeded', 'openai', 10), false);
+  const bridge = new ResponsesBridge(async () => new Response('{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window"}}', { status: 400 }));
+  const origWarn = console.warn; console.warn = () => {}; t.after(() => { console.warn = origWarn; });
+  const baseUrl = await bridge.start(); t.after(() => bridge.stop());
+  const reg = bridge.register({ targetModel: 'gpt-6.2-sol', fast: false, effort: 'high', openaiApiKey: 'oa' }); t.after(() => reg.release());
+  const res = await fetch(`${baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': reg.key, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 10, messages: [{ role: 'user', content: 'x'.repeat(4000) }] }) });
+  assert.equal(res.status, 400);
+  const json = await res.json() as { error: { type: string; message: string } };
+  assert.equal(json.error.type, 'invalid_request_error');
+  assert.match(json.error.message, /^prompt is too long: \d+ tokens > \d+ maximum$/);
 });
