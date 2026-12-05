@@ -17,10 +17,11 @@ export const keyRecordSchema = z.object({
 });
 export type KeyRecord = z.infer<typeof keyRecordSchema>;
 /** model: the configured Claude model (finding 13), so the probe never depends on one hard-coded model id. */
-export type KeyProbe = (key: string, signal: AbortSignal, model?: string) => Promise<{ ok: boolean; kind?: KeyReason; retryAfterMs?: number }>;
+export type CredentialKind = 'api' | 'oauth' | 'openai' | 'perplexity';
+export type KeyProbe = (key: string, signal: AbortSignal, model?: string, kind?: CredentialKind) => Promise<{ ok: boolean; kind?: KeyReason; retryAfterMs?: number }>;
 /** Used only when no model is passed (old callers). */
 const FALLBACK_PROBE_MODEL = 'claude-sonnet-5-5';
-type Credential = { id: string; key: string; label: string; kind: 'api' | 'oauth' };
+type Credential = { id: string; key: string; label: string; kind: CredentialKind };
 const restricted = ['account_on_hold', 'verification_required', 'oauth_org_not_allowed'];
 /** B2: a 429 cools only that key: the provider's retry-after, else 60 s, capped at 5 min. */
 export const rateLimitCooldownMs = (retryAfterMs?: number) => Math.min(5 * 60_000, Math.max(1000, retryAfterMs !== undefined && Number.isFinite(retryAfterMs) ? retryAfterMs : 60_000));
@@ -52,8 +53,23 @@ export class KeyPool {
   /** B1: called after any key works again (task or check), so an API-paused queue can resume. */
   onHealthy?: (source: 'task' | 'check') => void | Promise<void>;
   constructor(private config: Config, private store: StateStore, private probe: KeyProbe = messageProbe(), private now = Date.now) {
-    const sources = config.oauthToken ? [{ key: config.oauthToken, kind: 'oauth' as const }] : [config.apiKey, ...(config.backupKeys ?? [])].map(key => ({ key, kind: 'api' as const }));
-    this.credentials = [...new Map(sources.map(source => [source.key, source])).values()].map((source, i) => ({ ...source, id: createHash('sha256').update(source.key).digest('hex').slice(0, 16), label: config.keyLabels?.[i] ?? (source.kind === 'oauth' ? 'Claude OAuth' : `Key ${i + 1}`) }));
+    const sources: { key: string; kind: CredentialKind; label?: string }[] = [];
+    if (config.oauthToken) sources.push({ key: config.oauthToken, kind: 'oauth' });
+    else if (config.apiKey) {
+      for (const key of [config.apiKey, ...(config.backupKeys ?? [])]) sources.push({ key, kind: 'api' });
+    }
+    if (config.perplexityApiKey) sources.push({ key: config.perplexityApiKey, kind: 'perplexity', label: 'Perplexity' });
+    if (config.openaiApiKey) sources.push({ key: config.openaiApiKey, kind: 'openai', label: 'OpenAI' });
+    const unique = [...new Map(sources.map(source => [source.key, source])).values()];
+    let anthropicIdx = 0;
+    this.credentials = unique.map(source => {
+      let label = source.label;
+      if (!label) {
+        const idx = anthropicIdx++;
+        label = config.keyLabels?.[idx] ?? (source.kind === 'oauth' ? 'Claude OAuth' : `Key ${idx + 1}`);
+      }
+      return { ...source, id: createHash('sha256').update(source.key).digest('hex').slice(0, 16), label };
+    });
     this.primaryId = this.credentials[0].id;
     store.data.keyRecords ??= Object.create(null); store.data.disabledKeyIds ??= [];
     for (const c of this.credentials) {
@@ -67,7 +83,10 @@ export class KeyPool {
     this.credentials = this.credentials.filter(c => store.data.keyRecords![c.id].status !== 'retired');
     if (store.data.activeKeyId && store.data.keyRecords![store.data.activeKeyId]?.status === 'retired') delete store.data.activeKeyId;
   }
-  private configuredIds() { return new Set([...new Set([this.config.apiKey, ...(this.config.backupKeys ?? [])])].map(key => createHash('sha256').update(key).digest('hex').slice(0, 16))); }
+  private configuredIds() {
+    const keys = [this.config.apiKey, ...(this.config.backupKeys ?? []), this.config.oauthToken ?? '', this.config.perplexityApiKey ?? '', this.config.openaiApiKey ?? ''].filter(Boolean);
+    return new Set(keys.map(key => createHash('sha256').update(key).digest('hex').slice(0, 16)));
+  }
   private forget(id: string, reason: string) {
     const d = this.store.data; const record = d.keyRecords![id]; if (!record) return;
     delete d.keyRecords![id];
@@ -107,7 +126,10 @@ export class KeyPool {
     try { const credential = this.available()[0]; return credential ? this.configFor(credential) : undefined; }
     catch { return undefined; }
   }
-  configFor(credential: Credential): Config { return { ...this.config, apiKey: credential.kind === 'api' ? credential.key : '', oauthToken: credential.kind === 'oauth' ? credential.key : undefined }; }
+  configFor(credential: Credential): Config {
+    if (credential.kind === 'openai' || credential.kind === 'perplexity') return { ...this.config };
+    return { ...this.config, apiKey: credential.kind === 'api' ? credential.key : '', oauthToken: credential.kind === 'oauth' ? credential.key : undefined };
+  }
   async begin(id: string) {
     this.probeAbort?.abort();
     const r = this.record(id); if (r.status === 'retired') throw new Error('This key has been retired.');
@@ -179,7 +201,7 @@ export class KeyPool {
       let timedOut = false;
       const abort = this.probeAbort = new AbortController(); const timer = setTimeout(() => { timedOut = true; abort.abort(); }, 15_000);
       let result: Awaited<ReturnType<KeyProbe>>;
-      try { result = await this.probe(c.key, abort.signal, this.config.model); }
+      try { result = await this.probe(c.key, abort.signal, this.config.model, c.kind); }
       catch (error) { if (error instanceof ProbeAccountingError) throw error; if (abort.signal.aborted && !timedOut) continue; result = { ok: false, kind: 'network_error' }; }
       finally { clearTimeout(timer); if (this.probeAbort === abort) this.probeAbort = undefined; }
       if (this.stopped || this.record(c.id).status === 'retired' || (abort.signal.aborted && !timedOut) || r.lastAttemptAt !== lastAttempt) continue;
@@ -203,7 +225,39 @@ export class KeyPool {
 
 /** One output token on the configured model, fixed endpoint, no user content or raw error logging. */
 export function messageProbe(ledger?: UsageLedger, fetcher: typeof fetch = fetch): KeyProbe {
-  return async (key, signal, model = FALLBACK_PROBE_MODEL) => {
+  return async (key, signal, model = FALLBACK_PROBE_MODEL, credKind = 'api') => {
+    if (credKind === 'openai') {
+      const response = await fetcher('https://api.openai.com/v1/responses', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt-6-luna', input: 'OK', max_output_tokens: 16 }),
+        signal,
+        redirect: 'error',
+      });
+      if (response.ok) return { ok: true };
+      const body = await response.json().catch(() => ({})) as { error?: { code?: string; type?: string; message?: string } };
+      const detail = body.error?.message ?? '';
+      const errKind: KeyReason = response.status === 401 ? 'authentication_failed'
+        : response.status === 402 || /insufficient_quota|credit|billing/i.test(detail) ? 'billing_error'
+        : response.status === 429 ? 'rate_limit' : response.status >= 500 ? 'server_error' : 'unknown';
+      return { ok: false, kind: errKind };
+    }
+    if (credKind === 'perplexity') {
+      const response = await fetcher('https://api.perplexity.ai/v1/responses', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'anthropic/claude-haiku-5-5', input: 'OK', max_output_tokens: 16 }),
+        signal,
+        redirect: 'error',
+      });
+      if (response.ok) return { ok: true };
+      const body = await response.json().catch(() => ({})) as { error?: { type?: string; message?: string } };
+      const detail = body.error?.message ?? '';
+      const errKind: KeyReason = response.status === 401 ? 'authentication_failed'
+        : response.status === 402 || /credit|billing/i.test(detail) ? 'billing_error'
+        : response.status === 429 ? 'rate_limit' : response.status >= 500 ? 'server_error' : 'unknown';
+      return { ok: false, kind: errKind };
+    }
     const response = await fetcher('https://api.anthropic.com/v1/messages', { method: 'POST', headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'Reply OK.' }] }), signal, redirect: 'error' });
     const body = await response.json().catch(() => ({})) as { id?: string; model?: string; usage?: Record<string, unknown>; error?: { type?: string; message?: string } };
     if (response.ok && body.id && body.model && body.usage) {

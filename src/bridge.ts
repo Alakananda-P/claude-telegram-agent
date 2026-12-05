@@ -1,0 +1,598 @@
+import { createHash, randomBytes } from 'node:crypto';
+import http from 'node:http';
+import { isOpenAiBrainModel, supportsFast, supportsReasoningEffort } from './settings.js';
+
+export interface BridgeTarget {
+  targetModel: string;
+  fast: boolean;
+  effort: string;
+  openaiApiKey?: string;
+  perplexityApiKey?: string;
+  onOutcome?: (info: { provider: 'openai' | 'perplexity'; model: string; ok: boolean; status: number; costUsd?: number }) => void;
+}
+
+interface UpstreamRoute {
+  provider: 'openai' | 'perplexity';
+  url: string;
+  apiKey: string;
+  model: string;
+  isOpenAiFamily: boolean;
+}
+
+const BRIDGE_KEY_PREFIX = 'sk-ant-api03-bridge-';
+
+function sanitizeId(id: string): string {
+  if (/^[a-zA-Z0-9_-]{1,64}$/.test(id)) return id;
+  return 'call_' + createHash('sha256').update(id).digest('hex').slice(0, 32);
+}
+
+function sanitizeSchema(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(sanitizeSchema);
+  if (!node || typeof node !== 'object') return node;
+  const src = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (['$schema', 'defer_loading', 'cache_control', 'strict', 'examples'].includes(k)) continue;
+    out[k] = sanitizeSchema(v);
+  }
+  if (out.type === 'object' && (!out.properties || typeof out.properties !== 'object')) {
+    out.properties = {};
+  }
+  return out;
+}
+
+function textFromBlocks(blocks: unknown): { text: string; images: string[] } {
+  if (typeof blocks === 'string') return { text: blocks, images: [] };
+  if (!Array.isArray(blocks)) return { text: '', images: [] };
+  const parts: string[] = [];
+  const images: string[] = [];
+  for (const item of blocks) {
+    if (!item || typeof item !== 'object') continue;
+    const b = item as Record<string, unknown>;
+    if (b.type === 'text' && typeof b.text === 'string') parts.push(b.text);
+    else if (b.type === 'image' && b.source && typeof b.source === 'object') {
+      const s = b.source as Record<string, unknown>;
+      if (s.type === 'base64' && typeof s.data === 'string' && typeof s.media_type === 'string') {
+        images.push(`data:${s.media_type};base64,${s.data}`);
+      } else if (s.type === 'url' && typeof s.url === 'string') {
+        images.push(s.url);
+      }
+    }
+  }
+  return { text: parts.join('\n'), images };
+}
+
+export function buildResponsesRequest(
+  body: Record<string, unknown>,
+  route: UpstreamRoute,
+  target: BridgeTarget,
+  stream: boolean,
+): Record<string, unknown> {
+  let instructions = '';
+  if (typeof body.system === 'string') instructions = body.system;
+  else if (Array.isArray(body.system)) {
+    instructions = body.system
+      .map(b => (b && typeof b === 'object' && (b as { type?: unknown }).type === 'text' ? String((b as { text?: unknown }).text ?? '') : ''))
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  const input: unknown[] = [];
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    const m = msg as { role?: unknown; content?: unknown };
+    const role = m.role === 'assistant' ? 'assistant' : 'user';
+    if (typeof m.content === 'string') {
+      if (m.content) {
+        input.push({ type: 'message', role, content: [{ type: role === 'assistant' ? 'output_text' : 'input_text', text: m.content }] });
+      }
+      continue;
+    }
+    if (!Array.isArray(m.content)) continue;
+    let bufferedContent: Record<string, unknown>[] = [];
+    const flushContent = () => {
+      if (!bufferedContent.length) return;
+      input.push({ type: 'message', role, content: bufferedContent });
+      bufferedContent = [];
+    };
+    const extraImages: string[] = [];
+    for (const rawBlock of m.content) {
+      if (!rawBlock || typeof rawBlock !== 'object') continue;
+      const b = rawBlock as Record<string, unknown>;
+      if (b.type === 'thinking' || b.type === 'redacted_thinking') continue;
+      if (b.type === 'text' && typeof b.text === 'string') {
+        if (b.text) bufferedContent.push({ type: role === 'assistant' ? 'output_text' : 'input_text', text: b.text });
+      } else if (b.type === 'image' && role === 'user' && b.source && typeof b.source === 'object') {
+        const s = b.source as Record<string, unknown>;
+        const imageUrl = s.type === 'base64' && typeof s.data === 'string' && typeof s.media_type === 'string'
+          ? `data:${s.media_type};base64,${s.data}`
+          : s.type === 'url' && typeof s.url === 'string' ? s.url : '';
+        if (imageUrl) bufferedContent.push({ type: 'input_image', image_url: imageUrl });
+      } else if (b.type === 'tool_use' && role === 'assistant') {
+        flushContent();
+        const callId = sanitizeId(String(b.id ?? randomBytes(8).toString('hex')));
+        const args = typeof b.input === 'string' ? b.input : JSON.stringify(b.input ?? {});
+        input.push({ type: 'function_call', call_id: callId, name: String(b.name ?? ''), arguments: args });
+      } else if (b.type === 'tool_result') {
+        flushContent();
+        const callId = sanitizeId(String(b.tool_use_id ?? ''));
+        const { text, images } = textFromBlocks(b.content);
+        const out = b.is_error ? `[ERROR] ${text || 'Tool failed'}` : (text || '(empty)');
+        input.push({ type: 'function_call_output', call_id: callId, output: out });
+        extraImages.push(...images);
+      }
+    }
+    flushContent();
+    if (extraImages.length) {
+      input.push({
+        type: 'message',
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Image(s) returned by the tool above:' },
+          ...extraImages.map(image_url => ({ type: 'input_image', image_url })),
+        ],
+      });
+    }
+  }
+
+  const tools: unknown[] = [];
+  if (Array.isArray(body.tools)) {
+    for (const rawTool of body.tools) {
+      if (!rawTool || typeof rawTool !== 'object') continue;
+      const t = rawTool as Record<string, unknown>;
+      if (typeof t.name !== 'string' || !t.name) continue;
+      tools.push({
+        type: 'function',
+        name: t.name,
+        description: typeof t.description === 'string' && t.description ? t.description.slice(0, 1024) : t.name,
+        parameters: sanitizeSchema(t.input_schema ?? { type: 'object', properties: {} }),
+        strict: false,
+      });
+    }
+  }
+
+  let toolChoice: unknown;
+  if (body.tool_choice === 'auto' || (body.tool_choice && typeof body.tool_choice === 'object' && (body.tool_choice as { type?: unknown }).type === 'auto')) {
+    toolChoice = 'auto';
+  } else if (body.tool_choice === 'any' || (body.tool_choice && typeof body.tool_choice === 'object' && (body.tool_choice as { type?: unknown }).type === 'any')) {
+    toolChoice = 'required';
+  } else if (body.tool_choice === 'none' || (body.tool_choice && typeof body.tool_choice === 'object' && (body.tool_choice as { type?: unknown }).type === 'none')) {
+    toolChoice = 'none';
+  } else if (body.tool_choice && typeof body.tool_choice === 'object' && (body.tool_choice as { type?: unknown }).type === 'tool') {
+    toolChoice = { type: 'function', name: String((body.tool_choice as { name?: unknown }).name ?? '') };
+  }
+
+  const reqEffort = typeof (body.output_config as { effort?: unknown } | undefined)?.effort === 'string'
+    ? String((body.output_config as { effort?: unknown }).effort)
+    : target.effort;
+  const thinkingDisabled = (body.thinking as { type?: unknown } | undefined)?.type === 'disabled';
+  const maxOutputTokens = Math.min(Math.max(Number(body.max_tokens) || 8192, 16), 32768);
+
+  const payload: Record<string, unknown> = {
+    model: route.model,
+    input: input.length ? input : [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Continue.' }] }],
+    max_output_tokens: maxOutputTokens,
+    stream,
+  };
+  if (instructions) payload.instructions = instructions;
+  if (tools.length) payload.tools = tools;
+  if (toolChoice !== undefined && tools.length) payload.tool_choice = toolChoice;
+  if (supportsReasoningEffort(route.model)) {
+    const effort = thinkingDisabled ? 'low' : reqEffort;
+    if (effort) payload.reasoning = { effort };
+  }
+  if (target.fast && route.isOpenAiFamily && supportsFast(target.targetModel)) {
+    payload.service_tier = 'fast';
+  }
+  return payload;
+}
+
+function anthropicErrorPayload(status: number, detail: string): { httpStatus: number; body: Record<string, unknown> } {
+  const safe = detail.replace(/sk-[A-Za-z0-9_-]+|pplx-[A-Za-z0-9_-]+/g, '[REDACTED]').slice(0, 260);
+  if (status === 401) return { httpStatus: 401, body: { type: 'error', error: { type: 'authentication_error', message: safe || 'Invalid API key' } } };
+  if (status === 402 || /insufficient.*credit|credit.*low|billing/i.test(safe)) {
+    return { httpStatus: 400, body: { type: 'error', error: { type: 'invalid_request_error', message: 'Your credit balance is too low to access the API.' } } };
+  }
+  if (status === 429) return { httpStatus: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: safe || 'Rate limit exceeded' } } };
+  if (status === 529) return { httpStatus: 529, body: { type: 'error', error: { type: 'overloaded_error', message: safe || 'Overloaded' } } };
+  if (status >= 500 || status === 0) return { httpStatus: 500, body: { type: 'error', error: { type: 'api_error', message: safe || 'Upstream server error' } } };
+  return { httpStatus: status || 400, body: { type: 'error', error: { type: 'invalid_request_error', message: safe || 'Invalid request' } } };
+}
+
+export function resolveRoutes(requestedCliModel: string, target: BridgeTarget): UpstreamRoute[] {
+  const isInternalHaiku = /^claude-haiku-/i.test(requestedCliModel) && !/haiku/i.test(target.targetModel);
+  if (isInternalHaiku) {
+    const routes: UpstreamRoute[] = [];
+    if (target.perplexityApiKey) {
+      routes.push({ provider: 'perplexity', url: 'https://api.perplexity.ai/v1/responses', apiKey: target.perplexityApiKey, model: 'anthropic/claude-haiku-5-5', isOpenAiFamily: false });
+    }
+    if (target.openaiApiKey) {
+      routes.push({ provider: 'openai', url: 'https://api.openai.com/v1/responses', apiKey: target.openaiApiKey, model: 'gpt-6-luna', isOpenAiFamily: true });
+    }
+    return routes;
+  }
+
+  const m = target.targetModel;
+  if (isOpenAiBrainModel(m)) {
+    const routes: UpstreamRoute[] = [];
+    if (target.openaiApiKey) {
+      routes.push({ provider: 'openai', url: 'https://api.openai.com/v1/responses', apiKey: target.openaiApiKey, model: m, isOpenAiFamily: true });
+    }
+    if (target.perplexityApiKey) {
+      routes.push({ provider: 'perplexity', url: 'https://api.perplexity.ai/v1/responses', apiKey: target.perplexityApiKey, model: `openai/${m}`, isOpenAiFamily: true });
+    }
+    return routes;
+  }
+
+  const routes: UpstreamRoute[] = [];
+  if (target.perplexityApiKey) {
+    routes.push({ provider: 'perplexity', url: 'https://api.perplexity.ai/v1/responses', apiKey: target.perplexityApiKey, model: m, isOpenAiFamily: m.startsWith('openai/') });
+  }
+  return routes;
+}
+
+export class ResponsesBridge {
+  private server?: http.Server;
+  private port = 0;
+  private attempts = new Map<string, BridgeTarget>();
+  private fetcher: typeof fetch;
+
+  constructor(fetcher: typeof fetch = fetch) {
+    this.fetcher = fetcher;
+  }
+
+  get url(): string {
+    if (!this.port) throw new Error('ResponsesBridge has not been started.');
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  async start(): Promise<string> {
+    if (this.server) return this.url;
+    const server = http.createServer((req, res) => {
+      void this.handle(req, res).catch(err => {
+        if (!res.headersSent) {
+          const mapped = anthropicErrorPayload(500, err instanceof Error ? err.message : 'Internal bridge error');
+          res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(mapped.body));
+        } else {
+          res.end();
+        }
+      });
+    });
+    server.requestTimeout = 300_000;
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Bridge failed to bind TCP port.');
+    this.port = addr.port;
+    this.server = server;
+    return this.url;
+  }
+
+  async stop(): Promise<void> {
+    if (!this.server) return;
+    const s = this.server;
+    this.server = undefined;
+    this.port = 0;
+    this.attempts.clear();
+    await new Promise<void>(resolve => s.close(() => resolve()));
+  }
+
+  register(target: BridgeTarget): { key: string; url: string; release: () => void } {
+    const key = BRIDGE_KEY_PREFIX + randomBytes(16).toString('hex');
+    this.attempts.set(key, target);
+    return { key, url: this.url, release: () => { this.attempts.delete(key); } };
+  }
+
+  private lookupTarget(req: http.IncomingMessage): BridgeTarget | undefined {
+    const xKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
+    const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization.replace(/^Bearer\s+/i, '').trim() : '';
+    return this.attempts.get(xKey) ?? this.attempts.get(auth);
+  }
+
+  private async readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+  }
+
+  private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const target = this.lookupTarget(req);
+    if (!target) {
+      const mapped = anthropicErrorPayload(401, 'Unknown bridge session key');
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(mapped.body));
+      return;
+    }
+
+    const reqUrl = req.url ?? '';
+    if (req.method === 'POST' && reqUrl.startsWith('/v1/messages/count_tokens')) {
+      const body = await this.readJson(req);
+      const approx = Math.max(1, Math.ceil(JSON.stringify(body).length / 4));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ input_tokens: approx }));
+      return;
+    }
+
+    if (req.method !== 'POST' || !reqUrl.startsWith('/v1/messages')) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'Not found' } }));
+      return;
+    }
+
+    const body = await this.readJson(req);
+    const cliModel = String(body.model ?? 'claude-opus-5-5');
+    const stream = body.stream !== false;
+    const routes = resolveRoutes(cliModel, target);
+    if (!routes.length) {
+      const mapped = anthropicErrorPayload(401, 'No OpenAI or Perplexity API key configured for this model');
+      res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(mapped.body));
+      return;
+    }
+
+    const abort = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abort.abort(); };
+    req.on('close', onClose);
+
+    let lastStatus = 500;
+    let lastDetail = 'Upstream request failed';
+
+    try {
+      for (const route of routes) {
+        const upstreamBody = buildResponsesRequest(body, route, target, stream);
+        let upstreamRes: Response;
+        try {
+          upstreamRes = await this.fetcher(route.url, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${route.apiKey}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify(upstreamBody),
+            signal: AbortSignal.any([abort.signal, AbortSignal.timeout(180_000)]),
+          });
+        } catch (err) {
+          lastStatus = 503;
+          lastDetail = err instanceof Error ? err.message : 'Network error';
+          target.onOutcome?.({ provider: route.provider, model: route.model, ok: false, status: 0 });
+          continue;
+        }
+
+        if (!upstreamRes.ok) {
+          lastStatus = upstreamRes.status;
+          lastDetail = await upstreamRes.text().catch(() => `HTTP ${upstreamRes.status}`);
+          target.onOutcome?.({ provider: route.provider, model: route.model, ok: false, status: upstreamRes.status });
+          continue;
+        }
+
+        if (!stream) {
+          const json = (await upstreamRes.json()) as Record<string, unknown>;
+          const converted = this.convertNonStreamResponse(json, cliModel, route, target);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(converted));
+          return;
+        }
+
+        await this.pipeSse(upstreamRes, res, cliModel, route, target);
+        return;
+      }
+
+      const mapped = anthropicErrorPayload(lastStatus, lastDetail);
+      res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(mapped.body));
+    } finally {
+      req.off('close', onClose);
+    }
+  }
+
+  private convertNonStreamResponse(json: Record<string, unknown>, cliModel: string, route: UpstreamRoute, target: BridgeTarget): Record<string, unknown> {
+    const content: Record<string, unknown>[] = [];
+    let hasToolUse = false;
+    const output = Array.isArray(json.output) ? json.output : [];
+    for (const rawItem of output) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<string, unknown>;
+      if (item.type === 'message' && Array.isArray(item.content)) {
+        for (const c of item.content) {
+          if (c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string') {
+            content.push({ type: 'text', text: String((c as { text?: unknown }).text) });
+          }
+        }
+      } else if (item.type === 'function_call') {
+        hasToolUse = true;
+        let inputObj: Record<string, unknown> = {};
+        try { inputObj = JSON.parse(String(item.arguments ?? '{}')) as Record<string, unknown>; } catch {}
+        content.push({
+          type: 'tool_use',
+          id: sanitizeId(String(item.call_id ?? item.id ?? randomBytes(8).toString('hex'))),
+          name: String(item.name ?? ''),
+          input: inputObj,
+        });
+      }
+    }
+    if (!content.length) content.push({ type: 'text', text: '' });
+    const usage = (json.usage ?? {}) as Record<string, unknown>;
+    const inTok = Number(usage.input_tokens ?? 0) || 0;
+    const outTok = Number(usage.output_tokens ?? 0) || 0;
+    const cachedTok = Number((usage.input_tokens_details as { cached_tokens?: unknown } | undefined)?.cached_tokens ?? 0) || 0;
+    const costUsd = Number((usage.cost as { total_cost?: unknown } | undefined)?.total_cost);
+    target.onOutcome?.({ provider: route.provider, model: route.model, ok: true, status: 200, ...(Number.isFinite(costUsd) ? { costUsd } : {}) });
+    const incomplete = (json.incomplete_details as { reason?: unknown } | undefined)?.reason === 'max_output_tokens';
+    return {
+      id: typeof json.id === 'string' ? json.id : 'msg_' + randomBytes(8).toString('hex'),
+      type: 'message',
+      role: 'assistant',
+      model: cliModel,
+      content,
+      stop_reason: hasToolUse ? 'tool_use' : incomplete ? 'max_tokens' : 'end_turn',
+      stop_sequence: null,
+      usage: { input_tokens: inTok, output_tokens: outTok, cache_read_input_tokens: cachedTok, cache_creation_input_tokens: 0 },
+    };
+  }
+
+  private async pipeSse(upstreamRes: Response, res: http.ServerResponse, cliModel: string, route: UpstreamRoute, target: BridgeTarget): Promise<void> {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    const send = (ev: string, data: unknown) => {
+      if (!res.writableEnded) res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const msgId = 'msg_' + randomBytes(12).toString('hex');
+    const serviceTierUsed = target.fast && route.isOpenAiFamily && supportsFast(target.targetModel) ? 'fast' : 'standard';
+    send('message_start', {
+      type: 'message_start',
+      message: {
+        id: msgId, type: 'message', role: 'assistant', model: cliModel, content: [],
+        stop_reason: null, stop_sequence: null,
+        usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, speed: serviceTierUsed },
+      },
+    });
+
+    let nextIndex = 0;
+    let openTextIndex: number | undefined;
+    let textDeltaSeen = false;
+    let hasToolUse = false;
+    const toolBlocks = new Map<string, { index: number; deltaSeen: boolean; closed: boolean }>();
+
+    const closeText = () => {
+      if (openTextIndex !== undefined) {
+        send('content_block_stop', { type: 'content_block_stop', index: openTextIndex });
+        openTextIndex = undefined;
+      }
+    };
+    const ensureText = () => {
+      if (openTextIndex === undefined) {
+        openTextIndex = nextIndex++;
+        send('content_block_start', { type: 'content_block_start', index: openTextIndex, content_block: { type: 'text', text: '' } });
+      }
+      return openTextIndex;
+    };
+
+    let inputTokens = 0, outputTokens = 0, cachedTokens = 0;
+    let stopReason: 'end_turn' | 'tool_use' | 'max_tokens' = 'end_turn';
+    let costUsd: number | undefined;
+
+    const reader = upstreamRes.body?.getReader();
+    if (!reader) {
+      send('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } });
+      send('message_stop', { type: 'message_stop' });
+      res.end();
+      return;
+    }
+
+    const dec = new TextDecoder();
+    let buf = '';
+
+    const handleEvent = (ev: Record<string, unknown>) => {
+      const type = String(ev.type ?? '');
+      if (type === 'response.output_text.delta' && typeof ev.delta === 'string' && ev.delta) {
+        const idx = ensureText();
+        textDeltaSeen = true;
+        send('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: ev.delta } });
+      } else if (type === 'response.output_text.done' && typeof ev.text === 'string' && ev.text && !textDeltaSeen) {
+        const idx = ensureText();
+        textDeltaSeen = true;
+        send('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: ev.text } });
+      } else if (type === 'response.output_item.added' && ev.item && typeof ev.item === 'object') {
+        const item = ev.item as Record<string, unknown>;
+        if (item.type === 'function_call') {
+          closeText();
+          hasToolUse = true;
+          const itemKey = String(item.id ?? item.call_id ?? ev.output_index ?? nextIndex);
+          const idx = nextIndex++;
+          toolBlocks.set(itemKey, { index: idx, deltaSeen: false, closed: false });
+          send('content_block_start', {
+            type: 'content_block_start',
+            index: idx,
+            content_block: { type: 'tool_use', id: sanitizeId(String(item.call_id ?? item.id ?? itemKey)), name: String(item.name ?? ''), input: {} },
+          });
+        }
+      } else if (type === 'response.function_call_arguments.delta' && typeof ev.delta === 'string') {
+        const itemKey = String(ev.item_id ?? ev.output_index ?? '');
+        const tracked = toolBlocks.get(itemKey);
+        if (tracked && !tracked.closed && ev.delta) {
+          tracked.deltaSeen = true;
+          send('content_block_delta', { type: 'content_block_delta', index: tracked.index, delta: { type: 'input_json_delta', partial_json: ev.delta } });
+        }
+      } else if (type === 'response.output_item.done' && ev.item && typeof ev.item === 'object') {
+        const item = ev.item as Record<string, unknown>;
+        if (item.type === 'function_call') {
+          const itemKey = String(item.id ?? item.call_id ?? ev.output_index ?? '');
+          let tracked = toolBlocks.get(itemKey);
+          if (!tracked) {
+            closeText();
+            hasToolUse = true;
+            const idx = nextIndex++;
+            tracked = { index: idx, deltaSeen: false, closed: false };
+            toolBlocks.set(itemKey, tracked);
+            send('content_block_start', {
+              type: 'content_block_start',
+              index: idx,
+              content_block: { type: 'tool_use', id: sanitizeId(String(item.call_id ?? item.id ?? itemKey)), name: String(item.name ?? ''), input: {} },
+            });
+          }
+          if (!tracked.deltaSeen) {
+            const args = typeof item.arguments === 'string' && item.arguments ? item.arguments : '{}';
+            send('content_block_delta', { type: 'content_block_delta', index: tracked.index, delta: { type: 'input_json_delta', partial_json: args } });
+          }
+          if (!tracked.closed) {
+            tracked.closed = true;
+            send('content_block_stop', { type: 'content_block_stop', index: tracked.index });
+          }
+        }
+      } else if (type === 'response.completed' && ev.response && typeof ev.response === 'object') {
+        const r = ev.response as Record<string, unknown>;
+        const usage = (r.usage ?? {}) as Record<string, unknown>;
+        inputTokens = Number(usage.input_tokens ?? 0) || 0;
+        outputTokens = Number(usage.output_tokens ?? 0) || 0;
+        cachedTokens = Number((usage.input_tokens_details as { cached_tokens?: unknown } | undefined)?.cached_tokens ?? 0) || 0;
+        const c = Number((usage.cost as { total_cost?: unknown } | undefined)?.total_cost);
+        if (Number.isFinite(c)) costUsd = c;
+        if (typeof r.service_tier === 'string') { /* recorded via output */ }
+        const incomplete = (r.incomplete_details as { reason?: unknown } | undefined)?.reason === 'max_output_tokens';
+        stopReason = hasToolUse ? 'tool_use' : incomplete ? 'max_tokens' : 'end_turn';
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          const line = rawLine.replace(/\r$/, '');
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            handleEvent(JSON.parse(payload) as Record<string, unknown>);
+          } catch {}
+        }
+      }
+    } finally {
+      closeText();
+      for (const tracked of toolBlocks.values()) {
+        if (!tracked.closed) {
+          tracked.closed = true;
+          send('content_block_stop', { type: 'content_block_stop', index: tracked.index });
+        }
+      }
+      target.onOutcome?.({ provider: route.provider, model: route.model, ok: true, status: 200, ...(costUsd !== undefined ? { costUsd } : {}) });
+      send('message_delta', {
+        type: 'message_delta',
+        delta: { stop_reason: stopReason, stop_sequence: null },
+        usage: { input_tokens: inputTokens, output_tokens: outputTokens, cache_read_input_tokens: cachedTokens, cache_creation_input_tokens: 0, speed: serviceTierUsed },
+      });
+      send('message_stop', { type: 'message_stop' });
+      res.end();
+    }
+  }
+}

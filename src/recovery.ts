@@ -3,6 +3,7 @@ import { AgentApiError, ClaudeRunner, type Runner, type AgentRequest, type Agent
 import type { Config } from './config.js';
 import type { StateStore } from './state.js';
 import { KeyPool } from './key-pool.js';
+import { isOpenAiBrainModel } from './settings.js';
 
 /** Busy or unreachable API: worth one more try on the same key (M2). */
 export const BUSY_API_KINDS = ['overloaded', 'server_error', 'network_error'];
@@ -18,7 +19,18 @@ export class ResilientRunner implements Runner {
     // M2: a key cooling down after a busy API is still better than no key at all.
     try { available = this.pool.available(); if (!available.length) available = this.pool.available(true).slice(0, 1); }
     catch { throw new AgentApiError('account_restricted', 'The selected account is limited or restricted. Automatic rechecks will detect recovery; another account will not bypass this restriction. See /keys.'); }
-    if (!available.length) throw new AgentApiError('credentials_exhausted', 'No eligible Claude API key remains. Automatic rechecks will detect recovery. Tasks and files are preserved; see /keys.');
+    const bridgeMode = !this.config.apiKey && !this.config.oauthToken;
+    if (bridgeMode) {
+      const targetModel = request.settings?.model ?? this.config.model;
+      if (isOpenAiBrainModel(targetModel)) {
+        const openai = available.find(c => c.kind === 'openai');
+        const perplexity = available.find(c => c.kind === 'perplexity');
+        available = openai ? [openai] : perplexity ? [perplexity] : [];
+      } else {
+        available = available.filter(c => c.kind === 'perplexity').slice(0, 1);
+      }
+    }
+    if (!available.length) throw new AgentApiError('credentials_exhausted', 'No eligible API key remains. Automatic rechecks will detect recovery. Tasks and files are preserved; see /keys.');
     let switched = false; let lastError: AgentApiError | undefined; let onlyBusy = true;
     for (const credential of available) {
       let transient = 0;
@@ -31,7 +43,9 @@ export class ResilientRunner implements Runner {
         await this.pool.begin(credential.id);
         let result;
         try {
-          result = await this.factory(this.pool.configFor(credential)).run(current, async event => {
+          const baseCfg = this.pool.configFor(credential);
+          const attemptCfg = bridgeMode && !available.some(c => c.kind === 'openai') ? { ...baseCfg, openaiApiKey: undefined } : baseCfg;
+          result = await this.factory(attemptCfg).run(current, async event => {
             if (event.type === 'effect') effects = true;
             if (event.type === 'session') { d.sessionCredentials![event.id] = credential.id; await this.store.save(); }
             await emit(event);

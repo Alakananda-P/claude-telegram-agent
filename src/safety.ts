@@ -35,6 +35,7 @@ const TOKEN_PATTERNS: [string, RegExp][] = [
   ['Kaggle token', /\bKGAT_[A-Za-z0-9_-]{16,}/g],
   ['Telegram bot token', /\b\d{8,10}:[A-Za-z0-9_-]{35}\b/g],
   ['OpenAI key', /\bsk-(?!ant-)(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}/g],
+  ['Perplexity API key', /\bpplx-[A-Za-z0-9_-]{20,}/g],
   ['ElevenLabs key', /\bsk_[a-f0-9]{32,}\b/g],
   ['Hugging Face token', /\bhf_[A-Za-z0-9]{30,}\b/g],
   ['Google API key', /\bAIza[0-9A-Za-z_-]{25,}/g],

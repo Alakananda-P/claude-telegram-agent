@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { query } from '@anthropic-ai/claude-agent-sdk';
-import { agentEnvironment, type QueryFactory } from './agent.js';
+import { bridgeEnvironment, type QueryFactory } from './agent.js';
 import type { Config } from './config.js';
 import type { ChatTurn } from './chats.js';
 import { UsageLedger } from './usage.js';
@@ -23,6 +23,7 @@ export class HaikuTitles implements TitleGenerator {
     signal.addEventListener('abort', stop, { once: true });
     const timer = setTimeout(stop, 25000);
     let stream: ReturnType<QueryFactory> | undefined;
+    const bridge = bridgeEnvironment(config, config.perplexityApiKey ? 'anthropic/claude-haiku-5-5' : 'gpt-6-luna', false, 'low');
     const steps = new Map<string, { id: string; model: string; usage: Record<string, unknown> }>();
     let title: string | null = null;
     let verified = false;
@@ -35,7 +36,7 @@ export class HaikuTitles implements TitleGenerator {
         tools: [], mcpServers: {}, strictMcpConfig: true, settingSources: [], skills: [],
         permissionMode: 'default', canUseTool: async () => ({ behavior: 'deny', message: 'Title generation has no tools.' }),
         persistSession: false, maxTurns: 1, includePartialMessages: true,
-        env: { ...agentEnvironment(config), CLAUDE_CODE_MAX_OUTPUT_TOKENS: '256' }, abortController: abort, stderr: () => {},
+        env: { ...bridge.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: '256' }, abortController: abort, stderr: () => {},
       } });
       for await (const event of stream) {
         try {
@@ -71,7 +72,7 @@ export class HaikuTitles implements TitleGenerator {
       if (error instanceof TitleAccountingError) throw error;
       return null; // A provider/network failure leaves the readable fallback name.
     } finally {
-      stream?.close(); clearTimeout(timer); signal.removeEventListener('abort', stop);
+      stream?.close(); clearTimeout(timer); signal.removeEventListener('abort', stop); bridge.release();
     }
   }
 }

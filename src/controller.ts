@@ -12,7 +12,7 @@ import { apiFailureMessage, apiReason, apiRerunNote, apiToolsUsedMessage, planAp
 import type { CrashJournal, PreviousRun } from './crash-journal.js';
 import { StateStore, StateSaveError, noteMessageId } from './state.js';
 import { authorized, projectName, redact, privatePreview, safeFile, safeJson, sendableFile, secretPath, detectTokens, maskTokens, PathAccessError, type Message, type Callback } from './safety.js';
-import { EFFORTS, claudeSettings, effectiveSettings, settingsLabel, modelLabel, familyOf, familySettings, settingsFamily, type AgentSettings, type Effort } from './settings.js';
+import { BRAIN_MODELS, EFFORTS, claudeSettings, effectiveSettings, familyOf, familySettings, isBrainModel, mapLegacyClaudeToPerplexity, modelLabel, settingsFamily, settingsLabel, supportsFast, type AgentSettings, type Effort } from './settings.js';
 import { ModelCatalog, type CatalogModel } from './models.js';
 import { PriceBook } from './pricing.js';
 import { FINAL_DEPLOY_STATUSES, UpdateClient, UpdateError, type Deploy, type Http, type Updates } from './updater.js';
@@ -91,7 +91,7 @@ export interface Messenger {
 const HELP = `Your Claude assistant
 Send a task in plain text, or upload a document with instructions in its caption.
 /menu — buttons for all controls
-/model fable|opus|sonnet — choose model
+/model — choose AI model (Claude, GPT-6, Gemini 4, DeepSeek, GLM, Kimi)
 /efforts low|medium|high|xhigh|max — reasoning effort
 /fast on|off — Opus Fast mode preference
 /token count — lifetime tokens by model (also /tokens)
@@ -271,10 +271,20 @@ export class Controller {
 
   /** Model list; main.ts replaces it with one that fetches the Models API. */
   models: ModelCatalog;
-  /** The configured default Claude model (CLAUDE_MODEL, opus unless changed). */
+  /** True when running via OpenAI + Perplexity bridge instead of direct Anthropic keys. */
+  private get bridgeMode(): boolean { return !this.config.apiKey && !this.config.oauthToken; }
+  /** The configured default model. */
   private get defaultModel(): { model: string; family?: string } { return { model: this.config.model, ...(this.config.modelFamily ? { family: this.config.modelFamily } : {}) }; }
-  /** Owner settings; an old external model choice in state reads as the default Claude model. */
-  private get settings(): AgentSettings { return claudeSettings(this.store.data.settings ?? { ...this.defaultModel, effort: this.config.effort, fast: this.config.fast }, this.defaultModel); }
+  /** Owner settings; an old external model choice in state reads as the default model. */
+  private get settings(): AgentSettings {
+    const raw = this.store.data.settings ?? { ...this.defaultModel, effort: this.config.effort, fast: this.config.fast };
+    if (this.bridgeMode) {
+      const mapped = this.config.perplexityApiKey ? mapLegacyClaudeToPerplexity(raw.model) : raw.model;
+      if (isBrainModel(mapped)) return { ...raw, model: mapped, family: undefined };
+      return { ...raw, model: this.config.model, family: undefined };
+    }
+    return claudeSettings(raw, this.defaultModel);
+  }
   /** W47-08: after an unexpected restart, name the stopped task(s) and the likely cause. Says nothing on a normal start.
    * W48-09: previous is how the last run ended according to the crash journal; an abnormal end is reported once. */
   async restartNotice(previous?: PreviousRun): Promise<void> {
@@ -298,6 +308,7 @@ export class Controller {
 
   /** Tells the owner once when the newest model of the chosen family changes, e.g. Fable 5.1 -> Fable 5.2. */
   async announceModelChanges(): Promise<void> {
+    if (this.bridgeMode) return;
     const s = this.settings; const family = settingsFamily(s);
     const newest = this.models.current().get(family)?.id; if (!newest) return;
     const seen = this.store.data.modelNotices ??= {};
@@ -309,9 +320,14 @@ export class Controller {
   private get prices(): PriceBook { return this.ledger?.prices ?? new PriceBook(); }
   private effortsFor(model?: CatalogModel): Effort[] { return model?.efforts?.length ? model.efforts : [...EFFORTS]; }
   /** The settings a task runs with: the newest model of the chosen family, fast only where the
-   * fast price table lists it, and the nearest supported effort level. A non-Claude model id from
-   * an old task runs the default Claude model. Never persisted. */
+   * fast price table lists it, and the nearest supported effort level. Never persisted. */
   private resolved(settings: AgentSettings): AgentSettings {
+    if (this.bridgeMode || isBrainModel(settings.model)) {
+      const target = isBrainModel(settings.model) ? settings.model : (this.config.perplexityApiKey ? mapLegacyClaudeToPerplexity(settings.model) : this.config.model);
+      const chosen = isBrainModel(target) ? target : this.config.model;
+      const { family: _family, ...rest } = settings;
+      return effectiveSettings({ ...rest, model: chosen }, m => supportsFast(m));
+    }
     const s = claudeSettings(settings, this.defaultModel);
     const { family: _family, ...rest } = s;
     const model = this.models.current().get(settingsFamily(s)); const id = model?.id ?? s.model;
@@ -526,7 +542,7 @@ export class Controller {
       return;
     }
     const projectCallback = /^(pnew|ppage (?:active|archived|trashed) \d+|(?:pinfo|pedit|parchive|parchok|ptrash|ptrashok|prestore|ppurge) [a-zA-Z0-9][a-zA-Z0-9_-]{0,47}|pfiles [a-zA-Z0-9][a-zA-Z0-9_-]{0,47} \d+|ppurgeok [a-f0-9]{8})$/.test(data);
-    if (!/^(menu|help|status|stop|rename|new chat|fresh|model(?: [a-z]{1,32})?|efforts(?: (?:low|medium|high|xhigh|max))?|fast(?: (?:on|off))?|token count|cost|memory(?: (?:on|off|confirm-clear|clear))?|session(?: [a-zA-Z0-9_-]+)?|sessionpage \d+|history [a-zA-Z0-9_-]+ \d+|projects|project [a-zA-Z0-9_-]+|files|batch|process(?: [a-zA-Z0-9_-]+)?|discard [a-zA-Z0-9_-]+|queue(?: (?:pause|resume))?|task(?:cancel|first|retry|confirm) [a-zA-Z0-9_-]+|schedules|schedule(?:pause|resume|delete) [a-zA-Z0-9_-]+|trash|(?:delete|trashmove|restore|purge|purgeconfirm) [a-zA-Z0-9_-]+|backup(?: (?:export|files|daily|off))?|restorebackup confirm|health(?: retry)?|keys(?: retired)?|keyhistory [a-f0-9]{16} \d+|keyremove [a-f0-9]{16}|background(?: \d+)?|backgroundlog [a-f0-9]{16} \d+|backgroundcancel [a-f0-9]{16}|plan(?:ok|no) [a-f0-9]{8}|update(?:ok|no) [a-f0-9]{8}|deupdate(?:ok|no) [a-f0-9]{8}|upgrade(?:confirm|cancel) [a-f0-9]{8}|profile(?:ok|no) [a-f0-9]{8}|clock|games)$/.test(data) && !projectCallback) return;
+    if (!/^(menu|help|status|stop|rename|new chat|fresh|model(?: [a-zA-Z0-9_./-]{1,64})?|efforts(?: (?:low|medium|high|xhigh|max))?|fast(?: (?:on|off))?|token count|cost|memory(?: (?:on|off|confirm-clear|clear))?|session(?: [a-zA-Z0-9_-]+)?|sessionpage \d+|history [a-zA-Z0-9_-]+ \d+|projects|project [a-zA-Z0-9_-]+|files|batch|process(?: [a-zA-Z0-9_-]+)?|discard [a-zA-Z0-9_-]+|queue(?: (?:pause|resume))?|task(?:cancel|first|retry|confirm) [a-zA-Z0-9_-]+|schedules|schedule(?:pause|resume|delete) [a-zA-Z0-9_-]+|trash|(?:delete|trashmove|restore|purge|purgeconfirm) [a-zA-Z0-9_-]+|backup(?: (?:export|files|daily|off))?|restorebackup confirm|health(?: retry)?|keys(?: retired)?|keyhistory [a-f0-9]{16} \d+|keyremove [a-f0-9]{16}|background(?: \d+)?|backgroundlog [a-f0-9]{16} \d+|backgroundcancel [a-f0-9]{16}|plan(?:ok|no) [a-f0-9]{8}|update(?:ok|no) [a-f0-9]{8}|deupdate(?:ok|no) [a-f0-9]{8}|upgrade(?:confirm|cancel) [a-f0-9]{8}|profile(?:ok|no) [a-f0-9]{8}|clock|games)$/.test(data) && !projectCallback) return;
     await this.buttonPress.run({ editId: callback.message.message_id }, async () => { try {
       if (data === 'memory confirm-clear') await this.confirmMemoryClear();
       else {
@@ -730,18 +746,30 @@ export class Controller {
   private async controls(command: string, page = 0): Promise<void> {
     const s = this.settings;
     if (command === 'model') {
+      if (this.bridgeMode) {
+        const available = BRAIN_MODELS.filter(m => m.provider === 'openai' ? !!(this.config.openaiApiKey || this.config.perplexityApiKey) : !!this.config.perplexityApiKey);
+        const activeId = this.resolved(s).model;
+        const choices = available.map(m => button((m.id === activeId ? '✓ ' : '') + m.label, 'model ' + m.id));
+        const rows: Buttons = []; for (let i = 0; i < choices.length; i += 2) rows.push(choices.slice(i, i + 2));
+        return this.panel(`Model\n\nCurrent: ${settingsLabel(this.resolved(s))}\nChoose the model for your next task. OpenAI models try Direct OpenAI first, then Perplexity fallback.`, [...rows, ...BACK]);
+      }
       const current = this.models.current(); const family = settingsFamily(s);
       const choices = this.config.modelFamilies.filter(f => current.has(f)).map(f => button((f === family ? '✓ ' : '') + modelLabel(current.get(f)!.id), 'model ' + f));
       const rows: Buttons = []; for (let i = 0; i < choices.length; i += 2) rows.push(choices.slice(i, i + 2));
       return this.panel(`Model\n\nCurrent: ${settingsLabel(this.resolved(s))}\nChoose the model for your next task. Each choice runs the newest model of that family.`, [...rows, ...BACK]);
     }
     if (command === 'efforts' || command === 'effort') {
-      const levels = this.effortsFor(this.models.current().get(settingsFamily(s))); const effort = this.resolved(s).effort;
+      const levels = this.bridgeMode ? [...EFFORTS] : this.effortsFor(this.models.current().get(settingsFamily(s))); const effort = this.resolved(s).effort;
       const choices = levels.map(v => button((effort === v ? '✓ ' : '') + v, 'efforts ' + v));
       return this.panel(`Reasoning effort\n\nCurrent: ${effort}\nHigher effort can take longer and use more tokens.`, [choices.slice(0, 3), ...(choices.length > 3 ? [choices.slice(3)] : []), ...BACK]);
     }
-    if (command === 'fast') return this.panel(`Speed\n\n${settingsLabel(this.resolved(s))}\nFast preference: ${s.fast ? 'ON' : 'OFF'}\nFast mode applies to: ${[...this.models.current().values()].filter(m => this.prices.fastPrice(m.id)).map(m => modelLabel(m.id)).join(', ') || 'none of the current models'}; others use standard speed. Claude API capacity can temporarily put Fast mode in cooldown.`, [
-      [button('⚡ Fast ON', 'fast on'), button('Standard', 'fast off')], ...BACK]);
+    if (command === 'fast') {
+      const fastList = this.bridgeMode
+        ? BRAIN_MODELS.filter(m => supportsFast(m.id)).map(m => m.label).join(', ')
+        : ([...this.models.current().values()].filter(m => this.prices.fastPrice(m.id)).map(m => modelLabel(m.id)).join(', ') || 'none of the current models');
+      return this.panel(`Speed\n\n${settingsLabel(this.resolved(s))}\nFast preference: ${s.fast ? 'ON' : 'OFF'}\nFast mode applies to: ${fastList}; others use standard speed.`, [
+        [button('⚡ Fast ON', 'fast on'), button('Standard', 'fast off')], ...BACK]);
+    }
     if (command === 'memory') {
       const memoryPage = await this.memory.page('core', 0, 2400); const content = memoryPage.text; const memoryStats = await this.memory.list(0, 15);
       return this.panel(`Shared memory · ${this.store.data.memoryEnabled !== false ? 'ON' : 'OFF'}\n\n${content.slice(0, 2400) || 'Nothing saved yet. Tell me what to remember, or use /memory remember TEXT.'}${memoryPage.nextOffset !== null ? '\n…Ask me to show or tidy the rest.' : ''}\n\nTopics: ${memoryStats.totalTopics} · Stored: ${memoryStats.totalBytes.toLocaleString()} bytes · No fixed memory storage cap.\n${memoryStats.topics.map(t => t.topic).join(', ')}\nAsk naturally to search, read or update a topic.\n\nShared across every project and new chat. Turning it off does not erase old conversation history.`, [
@@ -868,16 +896,32 @@ export class Controller {
       if (['model', 'efforts', 'effort', 'fast'].includes(command ?? '')) {
         let next = { ...this.settings };
         if (command === 'model') {
-          const choice = argument.toLowerCase(); const family = /^[a-z]{1,32}$/.test(choice) ? choice : familyOf(choice);
-          if (!family || !this.config.modelFamilies.includes(family)) return this.panel('Choose ' + this.config.modelFamilies.join(', ') + '.');
-          const { family: _old, ...rest } = next; next = { ...rest, ...familySettings(family) };
-          const newest = this.models.current().get(family)?.id; if (newest) (this.store.data.modelNotices ??= {})[family] = newest;
+          if (this.bridgeMode) {
+            const q = argument.trim().toLowerCase();
+            const familyAlias: Record<string, string> = { opus: 'anthropic/claude-opus-5-5', sonnet: 'anthropic/claude-sonnet-5-5', fable: 'anthropic/claude-fable-5-2' };
+            const resolvedArg = familyAlias[q] ?? q;
+            const matched = BRAIN_MODELS.find(m =>
+              m.id.toLowerCase() === resolvedArg
+              || m.id.split('/').at(-1)?.toLowerCase() === resolvedArg
+              || m.label.toLowerCase() === q
+            );
+            if (!matched) return this.panel('Unknown model. Choose one from /model.');
+            if (matched.provider === 'perplexity' && !this.config.perplexityApiKey) return this.panel('Perplexity API key is not configured for this model.');
+            if (matched.provider === 'openai' && !this.config.openaiApiKey && !this.config.perplexityApiKey) return this.panel('Neither OpenAI nor Perplexity API key is configured for this model.');
+            const { family: _old, ...rest } = next;
+            next = { ...rest, model: matched.id };
+          } else {
+            const choice = argument.toLowerCase(); const family = /^[a-z]{1,32}$/.test(choice) ? choice : familyOf(choice);
+            if (!family || !this.config.modelFamilies.includes(family)) return this.panel('Choose ' + this.config.modelFamilies.join(', ') + '.');
+            const { family: _old, ...rest } = next; next = { ...rest, ...familySettings(family) };
+            const newest = this.models.current().get(family)?.id; if (newest) (this.store.data.modelNotices ??= {})[family] = newest;
+          }
         } else if (command === 'fast') {
           if (!['on', 'off'].includes(argument.toLowerCase())) return this.panel('Use /fast on or /fast off.');
           next.fast = argument.toLowerCase() === 'on';
         } else {
           if (!EFFORTS.includes(argument.toLowerCase() as Effort)) return this.panel('Choose low, medium, high, xhigh or max.');
-          const levels = this.effortsFor(this.models.current().get(settingsFamily(next)));
+          const levels = this.bridgeMode ? [...EFFORTS] : this.effortsFor(this.models.current().get(settingsFamily(next)));
           if (!levels.includes(argument.toLowerCase() as Effort)) return this.panel('This model supports: ' + levels.join(', ') + '.');
           next.effort = argument.toLowerCase() as Effort;
         }

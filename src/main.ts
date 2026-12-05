@@ -22,6 +22,7 @@ import { PriceBook, fetchPricingPage } from './pricing.js';
 import { UpdateClient, updateConfig } from './updater.js';
 import { CrashJournal, type PreviousRun } from './crash-journal.js';
 import { upgradeSelfCheck, updateVerdict } from './upgrade-check.js';
+import { ResponsesBridge } from './bridge.js';
 
 /** W48-09: set once the data folder is known; process-level handlers append to it. */
 let journal: CrashJournal | undefined;
@@ -35,6 +36,11 @@ async function main(): Promise<void> {
   if (process.argv.includes('--check')) {
     console.log(`Configuration valid: ${settingsLabel(config)}, auto; private owner configured. No network calls made.`);
     return;
+  }
+  const bridge = !config.apiKey && !config.oauthToken ? new ResponsesBridge() : undefined;
+  if (bridge) {
+    await bridge.start();
+    config.bridge = bridge;
   }
   for (const dir of ['home', 'claude', 'workspaces', 'bot']) await mkdir(path.join(config.dataDir, dir), { recursive: true, mode: 0o700 });
   journal = new CrashJournal(path.join(config.dataDir, 'bot', 'crash.log'), configSecrets(config));
@@ -147,7 +153,7 @@ async function main(): Promise<void> {
     await telegram.call('setMyCommands', { commands: [
       { command: 'help', description: 'Commands and capabilities' },
       { command: 'menu', description: 'Open control panel' },
-      { command: 'model', description: 'Choose Fable, Opus or Sonnet' },
+      { command: 'model', description: 'Choose AI model' },
       { command: 'efforts', description: 'Choose reasoning effort' },
       { command: 'fast', description: 'Fast mode on or off (supported models)' },
       { command: 'session', description: 'Saved chats and resume' },
@@ -211,6 +217,7 @@ async function main(): Promise<void> {
     stop();
     await controller.stop();
     await keys.stop();
+    await bridge?.stop();
   }
 }
 

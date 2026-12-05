@@ -1,5 +1,6 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
-import { agentEnvironment, type QueryFactory } from './agent.js';
+import { bridgeEnvironment, type QueryFactory } from './agent.js';
+import { cliModelFor } from './settings.js';
 import type { Config } from './config.js';
 import type { UsageLedger } from './usage.js';
 
@@ -21,6 +22,8 @@ export class LiveSteerResponder implements QuickResponder {
     const timer = setTimeout(stop, this.timeoutMs);
     let stream: ReturnType<QueryFactory> | undefined;
     let text: string | null = null;
+    const bridge = bridgeEnvironment(config, request.model, request.fast ?? config.fast, 'low');
+    const cliModel = cliModelFor(request.model);
     // R2-4: the fork's result carries the parent's cumulative usage; remember the parent's snapshot at fork time.
     const parent = this.ledger?.cumulative(request.session);
     try {
@@ -28,11 +31,11 @@ export class LiveSteerResponder implements QuickResponder {
       // in the message, and tools/speed match the main task: the fork then reads the chat from the prompt cache.
       const prompt = '[Live reply mode: the main task is still running in parallel. Answer this owner message briefly in the same language and voice. Do not use tools or change files; if a change is asked, say it will be applied in the next step of the running task. Never claim work is done unless the conversation shows it. Never promise actions, tools or capabilities; if unsure whether something is possible, say the running task will check and reply. Do not invent details. You cannot see the live state of helpers, background jobs or the running task: never say that a helper, job or the task stopped, paused, failed, crashed or finished; if asked about progress, say the running task is still working and will report.]\n\n' + request.text.slice(0, 8000);
       stream = this.makeQuery({ prompt, options: {
-        cwd: request.cwd, resume: request.session, forkSession: true, model: request.model, effort: 'low', thinking: { type: 'disabled' }, settings: { fastMode: request.fast ?? config.fast },
+        cwd: request.cwd, resume: request.session, forkSession: true, model: cliModel, effort: 'low', thinking: { type: 'disabled' }, settings: { fastMode: request.fast ?? config.fast },
         systemPrompt: { type: 'preset', preset: 'claude_code', append: 'You are answering a mid-task message from the owner while the main task keeps running in parallel. Answer briefly in the same language and voice as the conversation. You cannot run tools or change files here. If the owner asks for a change, say it will be applied in the next step of the running task. Never claim work is done unless the conversation shows it. Never promise actions, tools or capabilities; if unsure whether something is possible, say the running task will check and reply. Do not invent details. You cannot see the live state of helpers, background jobs or the running task: never say that a helper, job or the task stopped, paused, failed, crashed or finished; if asked about progress, say the running task is still working and will report. Never expose credentials or private configuration.' },
         tools: { type: 'preset', preset: 'claude_code' }, allowedTools: [], mcpServers: {}, strictMcpConfig: true, settingSources: [], skills: [],
         permissionMode: 'default', canUseTool: async () => ({ behavior: 'deny', message: 'Live replies cannot use tools.' }),
-        persistSession: false, maxTurns: 2, env: { ...agentEnvironment(config), CLAUDE_CODE_MAX_OUTPUT_TOKENS: '1024' }, abortController: abort, stderr: () => {},
+        persistSession: false, maxTurns: 2, env: { ...bridge.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: '1024' }, abortController: abort, stderr: () => {},
       } });
       for await (const event of stream) {
         if (abort.signal.aborted) return null;
@@ -45,7 +48,7 @@ export class LiveSteerResponder implements QuickResponder {
     } catch {
       return null; // The main task still answers; a failed live reply sends nothing.
     } finally {
-      stream?.close(); clearTimeout(timer); signal.removeEventListener('abort', stop);
+      stream?.close(); clearTimeout(timer); signal.removeEventListener('abort', stop); bridge.release();
     }
   }
 }

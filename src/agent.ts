@@ -3,7 +3,7 @@ import { query, type Options, type SDKMessage, type SDKUserMessage } from '@anth
 import { SteeringInput } from './steering.js';
 import { configSecrets, type Config } from './config.js';
 import { workspaceServer, AUTO_WORKSPACE_TOOL_NAMES, type WorkspaceContext } from './workspace-tools.js';
-import { claudeSettings, effectiveSettings, settingsLabel, type AgentSettings } from './settings.js';
+import { claudeSettings, cliModelFor, effectiveSettings, settingsLabel, type AgentSettings } from './settings.js';
 import { SharedMemory } from './memory.js';
 import { SessionCatalog, SESSION_TOOL_NAMES, sessionServer } from './sessions.js';
 import { MEMORY_TOOL_NAMES, memoryServer } from './memory-tools.js';
@@ -102,6 +102,25 @@ export function agentEnvironment(config: Config): Record<string, string | undefi
     CLAUDE_CODE_RESUME_INTERRUPTED_TURN: '0' };
 }
 
+export function bridgeEnvironment(config: Config, targetModel: string, fast: boolean, effort: string): { env: Record<string, string | undefined>; release: () => void } {
+  const base = agentEnvironment(config);
+  if (config.apiKey || config.oauthToken || !config.bridge) {
+    return { env: base, release: () => {} };
+  }
+  const reg = config.bridge.register({ targetModel, fast, effort, openaiApiKey: config.openaiApiKey, perplexityApiKey: config.perplexityApiKey });
+  return {
+    env: {
+      ...base,
+      ANTHROPIC_BASE_URL: reg.url,
+      ANTHROPIC_API_KEY: reg.key,
+      CLAUDE_CODE_OAUTH_TOKEN: undefined,
+      NO_PROXY: '127.0.0.1,localhost',
+      no_proxy: '127.0.0.1,localhost',
+    },
+    release: reg.release,
+  };
+}
+
 /** Silence allowed after an answer before the turn is closed: without, and with, helpers that still look pending. */
 export interface IdleLimits { answerMs: number; helperMs: number }
 export const IDLE_LIMITS: IdleLimits = { answerMs: 90_000, helperMs: 5 * 60_000 };
@@ -114,6 +133,8 @@ export class ClaudeRunner implements Runner {
     // Request settings were resolved by the controller (newest model, fast table, supported effort).
     // A non-Claude model id never reaches the SDK: it runs the configured default Claude model.
     const selected = claudeSettings(request.settings ?? effectiveSettings(this.config), { model: this.config.model });
+    const cliModel = cliModelFor(selected.model);
+    const bridge = bridgeEnvironment(this.config, selected.model, selected.fast, selected.effort);
     const memory = new SharedMemory(this.config.dataDir, configSecrets(this.config));
     const memoryText = request.memoryEnabled === false ? '' : await memory.context(request.prompt);
     const memoryPrompt = request.memoryEnabled === false
@@ -149,7 +170,7 @@ export class ClaudeRunner implements Runner {
     const allowed = [...(request.sessions ? SESSION_TOOL_NAMES : []), ...(request.memoryEnabled === false ? [] : MEMORY_TOOL_NAMES), ...(request.workspace ? AUTO_WORKSPACE_TOOL_NAMES : []), ...(request.projects ? PROJECT_TOOL_NAMES : [])];
     const options: Options = {
       cwd: request.cwd, resume: request.session,
-      model: selected.model, effort: selected.effort, thinking: { type: 'adaptive' },
+      model: cliModel, effort: selected.effort, thinking: { type: 'adaptive' },
       settings: { fastMode: selected.fast }, includePartialMessages: true, agentProgressSummaries: true,
       permissionMode: request.planMode ? 'plan' : this.config.permissionMode,
       tools: { type: 'preset', preset: 'claude_code' },
@@ -189,7 +210,7 @@ export class ClaudeRunner implements Runner {
         return repairingResponse || blockedBackground ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: repairingResponse ? 'Answer the pending owner message from existing context; this response correction cannot repeat actions or run additional tools.' : 'Native execution was denied. Background execution cannot be used to bypass that denial.' } } : {};
       }] }] },
       abortController: attempt,
-      env: agentEnvironment(this.config),
+      env: bridge.env,
       canUseTool: async (tool, input, { signal: toolSignal }) => { prompting++; try {
         if (tool === 'ExitPlanMode') {
           if (!request.planApproval) return { behavior: 'deny', message: 'No owner is available to approve a plan in this run. Stay in plan mode: put the plan in your final text and stop; the owner will reply in the next message.' };
@@ -271,7 +292,10 @@ export class ClaudeRunner implements Runner {
           throw safetyError;
         }
         if (event.type === 'result') {
-          await emit({ type: 'usage', session: event.session_id, id: event.uuid, models: event.modelUsage, cost: event.total_cost_usd });
+          const models = selected.model !== cliModel && event.modelUsage && Object.hasOwn(event.modelUsage, cliModel)
+            ? Object.fromEntries(Object.entries(event.modelUsage).map(([k, v]) => [k === cliModel ? selected.model : k, v]))
+            : event.modelUsage;
+          await emit({ type: 'usage', session: event.session_id, id: event.uuid, models, cost: event.total_cost_usd });
           if (event.fast_mode_state) await emit({ type: 'speed', state: event.fast_mode_state });
         }
         if (event.type === 'stream_event') {
@@ -279,7 +303,8 @@ export class ClaudeRunner implements Runner {
           const delta = event.event;
           if (!event.parent_tool_use_id && delta.type === 'message_delta' && delta.delta.stop_reason === 'refusal') safetyError = new AgentSafetyError();
           if (delta.type === 'message_start') {
-            const step = { id: delta.message.id, model: delta.message.model, usage: { ...delta.message.usage }, session: event.session_id };
+            const stepModel = selected.model !== cliModel && delta.message.model === cliModel ? selected.model : delta.message.model;
+            const step = { id: delta.message.id, model: stepModel, usage: { ...delta.message.usage }, session: event.session_id };
             steps.set(key, step);
             await emit({ type: 'step', ...step, complete: false });
           } else if (delta.type === 'message_delta') {
@@ -299,7 +324,7 @@ export class ClaudeRunner implements Runner {
         abort.signal.throwIfAborted();
         if (event.type === 'system' && event.subtype === 'init') {
           const mode = request.planMode ? 'plan' : 'auto';
-          if (event.model !== selected.model || event.permissionMode !== mode
+          if (event.model !== cliModel || event.permissionMode !== mode
             || (event.effort != null && event.effort !== selected.effort)) {
             throw new AgentError(`Claude configuration mismatch: expected ${settingsLabel(selected)} / ${mode}. No model fallback was accepted.`);
           }
@@ -312,14 +337,14 @@ export class ClaudeRunner implements Runner {
         } else if (event.type === 'assistant' && !event.parent_tool_use_id) {
           if (event.message.stop_reason === 'refusal') safetyError = new AgentSafetyError();
           if (safetyError) continue;
-          if (!event.error && [selected.model, '<synthetic>'].includes(event.message.model) && event.message.content.length && event.message.content.every(b => b.type === 'text' && !substantive(b.text))) continue;
+          if (!event.error && [cliModel, '<synthetic>'].includes(event.message.model) && event.message.content.length && event.message.content.every(b => b.type === 'text' && !substantive(b.text))) continue;
           if (event.error || event.message.model === '<synthetic>') {
             const detail = event.message.content.filter(b => b.type === 'text').map(b => b.text).join('\n');
             apiError = apiFailure(event.error, detail);
             // Consume the final result so completed usage still reaches the ledger.
             continue;
           }
-          if (event.message.model && event.message.model !== selected.model) {
+          if (event.message.model && event.message.model !== cliModel) {
             throw new AgentError('Claude main-agent model changed unexpectedly; job stopped rather than accepting a fallback.');
           }
           for (const block of event.message.content) {
@@ -403,6 +428,7 @@ export class ClaudeRunner implements Runner {
       abort.signal.removeEventListener('abort', cancelAttempt);
       attempt.abort();
       stream?.close();
+      bridge.release();
     }
   }
 }
