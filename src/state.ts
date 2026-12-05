@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { validSettings, type AgentSettings } from './settings.js';
 import type { Task, Schedule, Upload, Batch } from './automation.js';
@@ -197,7 +197,7 @@ export class StateStore {
         throw new Error('Invalid state');
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Cannot load bot state; inspect or restore the state backup before starting.');
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Cannot load bot state: ${file} is unreadable or invalid. Inspect it, or move it aside to start with fresh state (chats, projects and memory files are kept).`);
     }
     // Older installations may contain retired budget accounting. Preserve work,
     // sessions and update offsets, but discard those obsolete fields.
@@ -269,7 +269,9 @@ export class StateStore {
     const task = this.saving.then(async () => {
       await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
       const tmp = this.file + '.tmp';
-      await writeFile(tmp, snapshot, { mode: 0o600 });
+      // Fix 10: flush to disk before the rename so a crash cannot leave an empty or half-written state.json.
+      const handle = await open(tmp, 'w', 0o600);
+      try { await handle.writeFile(snapshot); await handle.sync(); } finally { await handle.close(); }
       await rename(tmp, this.file);
     }).catch(error => { if (this.last?.task === task) this.last = undefined; throw new StateSaveError(error); });
     this.last = { snapshot, task, at: Date.now(), telegramAt };

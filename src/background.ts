@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, lstat, readFile, writeFile, rename, access } from 'node:fs/promises';
+import { mkdir, lstat, readFile, writeFile, rename, access, rm } from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
 import { z } from 'zod';
@@ -21,6 +21,8 @@ export type BackgroundJob = z.infer<typeof backgroundJobSchema>;
 export interface BackgroundInput { name: string; project: string; chatKey: string; root: string; script: string; runtime: BackgroundJob['runtime']; args?: string[]; timeoutMs?: number }
 export class BackgroundError extends Error {}
 type LiveJob = { child: ChildProcess; stdoutRaw: string; stderrRaw: string; out: StringDecoder; err: StringDecoder; done: Promise<void>; resolve: () => void; reason?: BackgroundJob['status']; finishing?: boolean; timeout?: ReturnType<typeof setTimeout>; killTimer?: ReturnType<typeof setTimeout>; flushTimer?: ReturnType<typeof setTimeout>; exitTimer?: ReturnType<typeof setTimeout>; writing: Promise<void>; lastOutputAt?: number; end: (code?: number) => void };
+/** Finished background jobs kept with their logs (each log is at most 256 KiB). */
+export const BACKGROUND_KEEP = 50;
 const terminal = (job: BackgroundJob) => !['starting', 'running'].includes(job.status);
 const OUTPUT_LIMIT = 262_144;
 const MAX_NOTIFY_ATTEMPTS = 10;
@@ -61,6 +63,15 @@ export class BackgroundJobs {
       if (safe.endsWith(secret.slice(0, n))) { safe = safe.slice(0, -n) + '[REDACTED]'; break; }
     }
     return safe;
+  }
+  /** Fix 10: keeps the newest BACKGROUND_KEEP finished jobs; older records and their log files are removed. */
+  private async prune() {
+    const jobs = this.store.data.backgroundJobs!;
+    const finished = jobs.filter(terminal);
+    const drop = new Set(finished.slice(0, Math.max(0, finished.length - BACKGROUND_KEEP)));
+    if (!drop.size) return;
+    this.store.data.backgroundJobs = jobs.filter(j => !drop.has(j));
+    for (const job of drop) await rm(this.logFile(job.id), { force: true }).catch(() => {});
   }
   private async logDirectory() {
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
@@ -120,6 +131,7 @@ export class BackgroundJobs {
     assertProjectWork(this.store.data, input.project);
     if (this.store.data.backgroundJobs!.filter(j => !terminal(j)).length >= 2) throw new BackgroundError('At most two background jobs may run at once.');
     this.store.data.backgroundJobs!.push(job);
+    await this.prune();
     try { await this.store.save(); } catch { this.storageFailed = true; job.status = 'failed'; throw new BackgroundError('Background state could not be saved; no process was started.'); }
     if (this.closing) { job.status = 'interrupted'; job.finishedAt = new Date().toISOString(); await this.store.save(); throw new BackgroundError('The worker is stopping; no process was started.'); }
     const child = spawn(executable, [...prefix, script, ...job.args], { cwd: expected, env: this.environment(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });

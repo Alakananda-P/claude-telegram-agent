@@ -41,15 +41,18 @@ test('block-scalar and folded descriptions parse; missing frontmatter yields not
   assert.equal(parseSkillFile('No frontmatter here'), undefined);
 });
 
-test('a project skill wins a name clash with a global skill; both sources are merged', async () => {
+test('an owner (global) skill wins a name clash with a project skill; project skills only add new names', async () => {
   const { dataDir, cwd } = await dirs();
   await skill(path.join(dataDir, 'skills'), 'report', '---\ndescription: Global report\n---\nGLOBAL');
   await skill(path.join(dataDir, 'skills'), 'notes', '---\ndescription: Global notes\n---\nNOTES');
   await skill(path.join(cwd, '.claude', 'skills'), 'report', '---\ndescription: Project report\n---\nPROJECT');
-  const plugin = (await buildSkillPlugin(dataDir, cwd, () => {}))!;
-  assert.deepEqual(plugin.names, ['notes', 'report']);
+  await skill(path.join(cwd, '.claude', 'skills'), 'extra', '---\ndescription: Project extra\n---\nEXTRA');
+  const warnings: string[] = [];
+  const plugin = (await buildSkillPlugin(dataDir, cwd, w => warnings.push(w)))!;
+  assert.deepEqual(plugin.names, ['extra', 'notes', 'report']);
   const report = await readFile(path.join(plugin.path, 'skills', 'report', 'SKILL.md'), 'utf8');
-  assert.match(report, /Project report/); assert.match(report, /PROJECT$/); assert.doesNotMatch(report, /GLOBAL/);
+  assert.match(report, /Global report/); assert.match(report, /GLOBAL$/); assert.doesNotMatch(report, /PROJECT/);
+  assert.ok(warnings.some(w => /project skill "report" skipped/.test(w)));
 });
 
 test('invalid skills are skipped with a warning: bad name, no SKILL.md, no description, SKILL.md over 256 KB', async () => {

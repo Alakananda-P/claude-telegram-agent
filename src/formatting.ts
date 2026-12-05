@@ -80,3 +80,50 @@ export function telegramChunks(text: string, maximum = 3800): TelegramChunk[] {
   }
   flush(); return parts;
 }
+
+/** A markdown table header row followed by its |---|---| separator line. */
+const TABLE_SEPARATOR = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+/** Telegram rich messages: at most 32768 characters (kept below with margin). */
+export const RICH_MESSAGE_MAX = 30_000;
+
+/** True when the text holds at least one markdown table outside code fences: such a reply is sent as a native rich message. */
+export function hasMarkdownTable(text: string): boolean {
+  const lines = text.replace(/\r\n/g, '\n').split('\n'); let fence: string | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const f = /^\s*(`{3,}|~{3,})/.exec(lines[i]);
+    if (f) { fence = fence ? (lines[i].trim().startsWith(fence) ? undefined : fence) : f[1]; continue; }
+    if (!fence && lines[i].includes('|') && i + 1 < lines.length && TABLE_SEPARATOR.test(lines[i + 1])) return true;
+  }
+  return false;
+}
+
+/** W49-11: readable text of an incoming rich message (Bot API RichMessage). Tables become "a | b" lines; other
+ * blocks become lines of their text. Unknown block types are walked generically, so new types still yield text. */
+export function richMessageText(rich: unknown, max = 20_000): string {
+  const lines: string[] = [];
+  const inline = (value: unknown, depth = 0): string => {
+    if (depth > 12 || value == null) return '';
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value)) return value.map(v => inline(v, depth + 1)).join('');
+    if (typeof value === 'object') {
+      const o = value as Record<string, unknown>;
+      return inline(o.text ?? o.texts ?? o.content ?? '', depth + 1);
+    }
+    return '';
+  };
+  const block = (value: unknown, depth = 0): void => {
+    if (depth > 12 || value == null || typeof value !== 'object') return;
+    if (Array.isArray(value)) { for (const v of value) block(v, depth + 1); return; }
+    const o = value as Record<string, unknown>;
+    if (o.type === 'table' && Array.isArray(o.cells)) {
+      for (const row of o.cells) if (Array.isArray(row)) lines.push(row.map(c => inline((c as { text?: unknown })?.text).replace(/\s+/g, ' ').trim()).join(' | '));
+      return;
+    }
+    if (Array.isArray(o.items)) { for (const item of o.items) { const before = lines.length; block((item as { blocks?: unknown })?.blocks ?? item, depth + 1); if (lines.length > before) lines[before] = '- ' + lines[before]; } return; }
+    if (Array.isArray(o.blocks)) { block(o.blocks, depth + 1); return; }
+    const text = inline(o.text ?? o.title ?? o.caption ?? '').trim();
+    if (text) lines.push(text);
+  };
+  block((rich as { blocks?: unknown } | undefined)?.blocks);
+  return lines.join('\n').slice(0, max);
+}

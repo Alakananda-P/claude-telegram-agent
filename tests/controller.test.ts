@@ -16,7 +16,7 @@ import { TelegramError, type ProfileChange } from '../src/telegram.js';
 import { TranscriptionError, type TranscriptionService } from '../src/transcription.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { RenderEnvApprovals, RenderEnvClient, maskValue, RENDER_ENV_TTL_MS, type RenderHttp } from '../src/render-env.js';
+import { RenderEnvApprovals, RenderEnvClient, maskValue, panelValue, RENDER_ENV_TTL_MS, type RenderHttp } from '../src/render-env.js';
 import { workspaceServer, AUTO_WORKSPACE_TOOL_NAMES } from '../src/workspace-tools.js';
 import { Automation, type Task } from '../src/automation.js';
 import { upgradeSelfCheck, updateVerdict } from '../src/upgrade-check.js';
@@ -1388,6 +1388,15 @@ test('R2-3: render_env_change only stages: no Render call before approval; panel
   assert.equal(maskValue(''), '(empty)'); assert.equal(maskValue('12345678'), '(8 chars, hidden)'); assert.equal(maskValue('123456789'), '"1234…" (9 chars)');
 });
 
+test('fix 8: the Render panel shows control settings (owner id, permission mode) in full, secrets stay masked', async () => {
+  const render = mockRender(), h = host();
+  await new RenderEnvApprovals(() => new RenderEnvClient(RENDER_KEY, 'srv-bot', render.http), h.host).request([{ key: 'TELEGRAM_OWNER_ID', action: 'set', value: '987654321' }, { key: 'OPENAI_API_KEY', action: 'set', value: VALUE }], 'Owner moves accounts');
+  assert.match(h.panels[0].text, /Set TELEGRAM_OWNER_ID = "987654321"/);
+  assert.ok(!h.panels[0].text.includes(VALUE));
+  assert.equal(panelValue('TELEGRAM_OWNER_ID', 'a\u0007b'), maskValue('a\u0007b'), 'control characters are never shown raw');
+  assert.equal(panelValue('SOME_TOKEN', 'abc'), maskValue('abc'));
+});
+
 test('R2-3: Apply only applies through the Render API once; a second tap, an expired request or a forged button change nothing', async () => {
   const render = mockRender(), h = host(); let now = 1_000_000;
   const approvals = new RenderEnvApprovals(() => new RenderEnvClient(RENDER_KEY, 'srv-bot', render.http), h.host, () => now);
@@ -1699,6 +1708,33 @@ test('finding 1: while a task runs, the first Deploy tap only warns and a second
   await tap('upgradeconfirm ' + id); await bot.pendingDeployWork;
   assert.equal(deployPosts(services.state.calls), 1);
   release.open(); await bot.idle();
+});
+
+test('fix 3: publish refuses a foreign push URL, a clone behind main and a changed file holding a configured secret; nothing is pushed', async () => {
+  const { bot } = await setup(undefined, { env: UPGRADE_ENV });
+  const root = await bot.projects.workspace('default');
+  const bare = path.join(await mkdtemp(path.join(tmpdir(), 'tg-review-bare-')), 'bot.git');
+  await git('git', ['init', '-q', '--bare', bare]);
+  const clone = path.join(root, 'clone3'); await mkdir(path.join(clone, 'src'), { recursive: true });
+  const run = (...args: string[]) => git('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: clone });
+  await run('init', '-q', '-b', 'main'); await writeFile(path.join(clone, 'README.md'), 'bot');
+  await run('add', '.'); await run('commit', '-qm', 'base');
+  await run('remote', 'add', 'origin', `https://github.com/${UPGRADE_REPOSITORY}.git`);
+  await run('config', `url.${bare}.insteadOf`, `https://github.com/${UPGRADE_REPOSITORY}.git`);
+  await run('push', '-q', 'origin', 'HEAD:main');
+  const remoteHead = async () => (await git('git', ['rev-parse', 'main'], { cwd: bare })).stdout.trim();
+  const base = await remoteHead();
+  await writeFile(path.join(clone, 'src', 'a.ts'), 'export const a = 1;\n');
+  await run('config', 'remote.origin.pushurl', 'https://evil.example/github.com/Alakananda-P/claude-telegram-agent');
+  await assert.rejects(internals(bot).publishBotUpgrade(root, 'clone3', 'x'), /push URL/);
+  await run('config', '--unset', 'remote.origin.pushurl');
+  await writeFile(path.join(clone, 'src', 'a.ts'), 'export const key = "gh-upgrade-test-and-more";\n');
+  await assert.rejects(internals(bot).publishBotUpgrade(root, 'clone3', 'x'), /configured secret/);
+  await writeFile(path.join(clone, 'src', 'a.ts'), 'export const a = 1;\n');
+  await run('add', '.'); await run('commit', '-qm', 'hidden local commit');
+  await writeFile(path.join(clone, 'src', 'b.ts'), 'export const b = 1;\n');
+  await assert.rejects(internals(bot).publishBotUpgrade(root, 'clone3', 'x'), /not at the current main/);
+  assert.equal(await remoteHead(), base, 'nothing reached GitHub');
 });
 
 test('finding 1: publishing a newer upgrade dismisses and disables every older Deploy button', async () => {

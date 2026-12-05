@@ -60,6 +60,9 @@ test('set_bot_profile applies only after the owner taps Approve', async () => {
   await assert.rejects(bot.requestProfileChange(root, { photo_file: 'me.png' }), /jpg/);
   await assert.rejects(bot.requestProfileChange(root, { photo_file: '../me.jpg' }), /not allowed/);
   await assert.rejects(bot.requestProfileChange(root, {}), /at least one/);
+  // Fix 7: the panel would mask a secret, so the owner would approve text other than what is published.
+  await assert.rejects(bot.requestProfileChange(root, { description: 'Support: 123456:abcdefghijklmnopqrstuvw' }), /secret or token/);
+  assert.equal(panels.length, 0, 'nothing was staged');
   const first = await bot.requestProfileChange(root, { name: 'Myra', photo_file: 'me.jpg' });
   assert.match(panels.at(-1)!.text, /Name: Myra[\s\S]*me\.jpg/); assert.equal(applied.length, 0);
   const callback = (data: string) => bot.callback({ id: 'cb', from: { id: 123 }, message: { from: { id: 123 }, chat: { id: 123, type: 'private' }, text: '', message_id: 5 }, data });

@@ -83,14 +83,18 @@ async function readSkills(root: string, origin: Source['origin'], warn: (text: s
 
 /**
  * Builds a skills-only local plugin from <dataDir>/skills and <cwd>/.claude/skills
- * (a project skill wins a name clash). The plugin root holds only .claude-plugin/
+ * (a project skill can only add new names; owner skills win a clash). The plugin root holds only .claude-plugin/
  * and skills/; never hooks, agents, commands or MCP config. Each version is built
  * in a temporary folder and renamed into place under a content hash, so parallel
  * queries never see a half-written plugin. Returns undefined when no skill is valid.
  */
 export async function buildSkillPlugin(dataDir: string, cwd: string, warn: (text: string) => void = text => console.warn(text)): Promise<SkillPlugin | undefined> {
   const chosen = new Map<string, Source>();
-  for (const source of [...await readSkills(path.join(dataDir, 'skills'), 'global', warn), ...await readSkills(path.join(cwd, '.claude', 'skills'), 'project', warn)]) chosen.set(source.name, source);
+  for (const source of [...await readSkills(path.join(dataDir, 'skills'), 'global', warn), ...await readSkills(path.join(cwd, '.claude', 'skills'), 'project', warn)]) {
+    // Fix 5: a project skill may add a new name but never replace an owner (global) skill.
+    if (source.origin === 'project' && chosen.has(source.name)) { warn(`Skills: project skill ${JSON.stringify(source.name)} skipped: an owner skill has that name.`); continue; }
+    chosen.set(source.name, source);
+  }
   if (!chosen.size) return undefined;
   const skills = [...chosen.values()].sort((a, b) => a.name.localeCompare(b.name));
   const manifest = JSON.stringify({ name: SKILL_PLUGIN_NAME, version: '1.0.0', description: 'Owner skills' }, null, 2) + '\n';

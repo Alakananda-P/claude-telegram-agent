@@ -574,3 +574,27 @@ test('local subagent refusal does not misclassify the main task as refused', asy
   const frames = [init,{type:'stream_event',parent_tool_use_id:'subtask',session_id:'session-1',uuid:'sub-refusal',event:{type:'message_delta',delta:{stop_reason:'refusal'},usage:{output_tokens:1}}},{type:'system',subtype:'model_refusal_fallback',scope:'local',session_id:'session-1',uuid:'local',api_refusal_category:'cyber'},result];
   const response = await new ClaudeRunner(config,factory(frames)).run({prompt:'Task',cwd:'/work'},()=>{},new AbortController());assert.equal(response.text,result.result);
 });
+
+test('fix 4: each helper copy keeps its own grant; a second live copy of the same helper is refused; built-in sub-agents get limits too', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tg-agent-helper-bind-'));
+  let options!: Options;
+  await new ClaudeRunner({ ...config, dataDir: dir, maxTurns: 3 }, factory([init, result], o => { options = o; })).run({ prompt: 'Audit', cwd: dir }, () => {}, new AbortController());
+  const signal = { signal: new AbortController().signal };
+  const base = { session_id: 'session-1', transcript_path: '', cwd: dir };
+  const pre = options.hooks!.PreToolUse![0].hooks[0], start = options.hooks!.SubagentStart![0].hooks[0], stop = options.hooks!.SubagentStop![0].hooks[0];
+  const decision = (out: unknown) => (out as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision;
+  const spawn = (prompt: string) => pre({ ...base, hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: { subagent_type: 'workspace-audit', prompt }, tool_use_id: 'spawn' }, undefined, signal);
+  const inside = (agent_id: string, agent_type: string, tool_name: string) => pre({ ...base, hook_event_name: 'PreToolUse', tool_name, tool_input: {}, tool_use_id: 't', agent_id, agent_type } as never, undefined, signal);
+  assert.notEqual(decision(await spawn('[[helper tools=Read,Bash maxTurns=2]] look')), 'deny');
+  assert.equal(decision(await spawn('[[helper tools=Read]] second copy')), 'deny', 'only one live copy per helper');
+  await start({ ...base, hook_event_name: 'SubagentStart', agent_id: 'a1', agent_type: 'workspace-audit' }, undefined, signal);
+  assert.notEqual(decision(await inside('a1', 'workspace-audit', 'Bash')), 'deny', 'the copy got its own Bash grant at start');
+  assert.equal(decision(await inside('a1', 'workspace-audit', 'Write')), 'deny');
+  assert.notEqual(decision(await inside('a1', 'workspace-audit', 'Read')), 'deny');
+  assert.equal(decision(await inside('a1', 'workspace-audit', 'Read')), 'deny', 'maxTurns=2 is enforced');
+  await stop({ ...base, hook_event_name: 'SubagentStop', agent_id: 'a1', agent_type: 'workspace-audit', stop_hook_active: false, agent_transcript_path: '' } as never, undefined, signal);
+  assert.notEqual(decision(await spawn('[[helper tools=Read]] next')), 'deny', 'after it stopped, a new copy may start');
+  for (const tool of ['Agent', 'AskUserQuestion']) assert.equal(decision(await inside('g1', 'general-purpose', tool)), 'deny', 'built-in sub-agents get the helper limits');
+  await inside('g1', 'general-purpose', 'Read'); await inside('g1', 'general-purpose', 'Read'); await inside('g1', 'general-purpose', 'Read');
+  assert.equal(decision(await inside('g1', 'general-purpose', 'Read')), 'deny', 'and the turn budget');
+});

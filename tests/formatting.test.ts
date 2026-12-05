@@ -31,3 +31,18 @@ test('Markdown tables become readable monospaced rows with full values', () => {
   assert.match(parts[0].html, /<pre>/); assert.match(parts[0].plain, /Book\s+│ ₹1,280/);
   assert.ok(!parts[0].plain.includes('---:')); assert.match(parts[0].plain, /Pen/);
 });
+
+test('W49: tables are detected outside code fences only, and incoming rich messages are read as text', async () => {
+  const { hasMarkdownTable, richMessageText } = await import('../src/formatting.js');
+  assert.equal(hasMarkdownTable('| a | b |\n|---|---|\n| 1 | 2 |'), true);
+  assert.equal(hasMarkdownTable('a | b without separator'), false);
+  assert.equal(hasMarkdownTable('```\n| a | b |\n|---|---|\n```'), false);
+  const text = richMessageText({ blocks: [
+    { type: 'section_heading', text: 'Prices' },
+    { type: 'table', cells: [[{ text: 'Plan', is_header: true }, { text: 'Cost', is_header: true }], [{ text: ['Pro'] }, { text: { type: 'bold', text: '₹99' } }]] },
+    { type: 'list', items: [{ blocks: [{ type: 'paragraph', text: 'monthly' }] }] },
+    { type: 'future_block', text: 'still read' },
+  ] });
+  assert.equal(text, 'Prices\nPlan | Cost\nPro | ₹99\n- monthly\nstill read');
+  assert.equal(richMessageText(undefined), '');
+});

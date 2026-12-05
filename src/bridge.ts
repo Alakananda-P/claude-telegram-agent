@@ -24,6 +24,11 @@ export interface BridgeTarget {
 /** Helper sub-agents are defined with model `claude-helper-<name>`; the CLI passes that id through to the bridge. */
 export const HELPER_MODEL_PREFIX = 'claude-helper-';
 
+/** Longest silence allowed from a provider: before the first byte, and between stream chunks. */
+export const UPSTREAM_IDLE_MS = 180_000;
+/** Largest request body the bridge reads (fix 6); bigger bodies get 413 before they are buffered. */
+export const MAX_BRIDGE_BODY_BYTES = 64 * 1024 * 1024;
+
 /** The routing target for one request: a helper request runs on the model/effort its parent chose for it. */
 export function helperTarget(target: BridgeTarget, cliModel: string, body: Record<string, unknown>): BridgeTarget {
   if (!cliModel.startsWith(HELPER_MODEL_PREFIX)) return target;
@@ -421,6 +426,8 @@ export function resolveRoutes(requestedCliModel: string, target: BridgeTarget): 
   return routes;
 }
 
+class BodyTooLarge extends Error {}
+
 export class ResponsesBridge {
   private server?: http.Server;
   private port = 0;
@@ -495,8 +502,14 @@ export class ResponsesBridge {
   }
 
   private async readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > MAX_BRIDGE_BODY_BYTES) throw new BodyTooLarge();
+    const chunks: Buffer[] = []; let size = 0;
+    for await (const chunk of req) {
+      size += (chunk as Buffer).length;
+      if (size > MAX_BRIDGE_BODY_BYTES) throw new BodyTooLarge();
+      chunks.push(chunk as Buffer);
+    }
     return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
   }
 
@@ -511,7 +524,16 @@ export class ResponsesBridge {
 
     const reqUrl = req.url ?? '';
     if (req.method === 'POST' && reqUrl.startsWith('/v1/messages/count_tokens')) {
-      const body = await this.readJson(req);
+      let body: Record<string, unknown>;
+    try { body = await this.readJson(req); }
+    catch (error) {
+      if (!(error instanceof BodyTooLarge)) throw error;
+      const mapped = anthropicErrorPayload(413, `Request is larger than ${MAX_BRIDGE_BODY_BYTES} bytes`);
+      res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+      res.end(JSON.stringify(mapped.body));
+      req.destroy();
+      return;
+    }
       const approx = Math.max(1, Math.ceil(JSON.stringify(body).length / 4));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ input_tokens: approx }));
@@ -524,7 +546,16 @@ export class ResponsesBridge {
       return;
     }
 
-    const body = await this.readJson(req);
+    let body: Record<string, unknown>;
+    try { body = await this.readJson(req); }
+    catch (error) {
+      if (!(error instanceof BodyTooLarge)) throw error;
+      const mapped = anthropicErrorPayload(413, `Request is larger than ${MAX_BRIDGE_BODY_BYTES} bytes`);
+      res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+      res.end(JSON.stringify(mapped.body));
+      req.destroy();
+      return;
+    }
     const cliModel = String(body.model ?? 'claude-opus-5-5');
     target = helperTarget(target, cliModel, body);
     const stream = body.stream === true;
@@ -543,7 +574,7 @@ export class ResponsesBridge {
 
     const abort = new AbortController();
     const onClose = () => { if (!res.writableEnded) abort.abort(); };
-    req.on('close', onClose);
+    res.on('close', onClose);
 
     let lastStatus = 500;
     let lastDetail = 'Upstream request failed';
@@ -560,6 +591,11 @@ export class ResponsesBridge {
         }
         attempted = true;
         const upstreamBody = buildResponsesRequest(body, route, target, stream);
+        // Fix 1: the deadline covers waiting for an answer, and then each silent gap in the stream;
+        // a long answer that keeps streaming is never cut at a fixed total time.
+        const routeAbort = new AbortController();
+        let deadline = setTimeout(() => routeAbort.abort(), UPSTREAM_IDLE_MS);
+        const touch = () => { clearTimeout(deadline); deadline = setTimeout(() => routeAbort.abort(), UPSTREAM_IDLE_MS); };
         let upstreamRes: Response;
         try {
           upstreamRes = await this.fetcher(route.url, {
@@ -569,9 +605,10 @@ export class ResponsesBridge {
               'content-type': 'application/json',
             },
             body: JSON.stringify(upstreamBody),
-            signal: AbortSignal.any([abort.signal, AbortSignal.timeout(180_000)]),
+            signal: AbortSignal.any([abort.signal, routeAbort.signal]),
           });
         } catch (err) {
+          clearTimeout(deadline);
           lastStatus = 503;
           lastDetail = err instanceof Error ? err.message : 'Network error';
           console.warn('bridge_upstream_error', JSON.stringify({
@@ -583,6 +620,7 @@ export class ResponsesBridge {
         }
 
         if (!upstreamRes.ok) {
+          clearTimeout(deadline);
           lastStatus = upstreamRes.status;
           lastDetail = await upstreamRes.text().catch(() => `HTTP ${upstreamRes.status}`);
           console.warn('bridge_upstream_error', JSON.stringify({
@@ -595,14 +633,15 @@ export class ResponsesBridge {
         }
 
         if (!stream) {
-          const json = (await upstreamRes.json()) as Record<string, unknown>;
+          let json: Record<string, unknown>;
+          try { json = (await upstreamRes.json()) as Record<string, unknown>; } finally { clearTimeout(deadline); }
           const converted = this.convertNonStreamResponse(json, cliModel, route, target);
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify(converted));
           return;
         }
 
-        await this.pipeSse(upstreamRes, res, cliModel, route, target);
+        try { await this.pipeSse(upstreamRes, res, cliModel, route, target, touch); } finally { clearTimeout(deadline); }
         return;
       }
 
@@ -768,7 +807,7 @@ export class ResponsesBridge {
     };
   }
 
-  private async pipeSse(upstreamRes: Response, res: http.ServerResponse, cliModel: string, route: UpstreamRoute, target: BridgeTarget): Promise<void> {
+  private async pipeSse(upstreamRes: Response, res: http.ServerResponse, cliModel: string, route: UpstreamRoute, target: BridgeTarget, touch: () => void = () => {}): Promise<void> {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     const send = (ev: string, data: unknown) => {
       if (!res.writableEnded) res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -809,6 +848,8 @@ export class ResponsesBridge {
     let stopReason: 'end_turn' | 'tool_use' | 'max_tokens' = 'end_turn';
     let costUsd: number | undefined;
     let failure: { code: string; message: string } | undefined;
+    // Fix 1: only a terminal provider event ends the answer; an early EOF or read error is a failure, never a clean stop.
+    let finished = false;
 
     const reader = upstreamRes.body?.getReader();
     if (!reader) {
@@ -879,6 +920,7 @@ export class ResponsesBridge {
           }
         }
       } else if (type === 'response.completed' && ev.response && typeof ev.response === 'object') {
+        finished = true;
         const r = ev.response as Record<string, unknown>;
         const usage = (r.usage ?? {}) as Record<string, unknown>;
         ({ input: inputTokens, output: outputTokens, cacheRead: cachedTokens, cacheWrite: cacheWriteTokens } = anthropicUsage(usage));
@@ -888,6 +930,7 @@ export class ResponsesBridge {
         const incomplete = (r.incomplete_details as { reason?: unknown } | undefined)?.reason === 'max_output_tokens';
         stopReason = hasToolUse ? 'tool_use' : incomplete ? 'max_tokens' : 'end_turn';
       } else if (type === 'response.incomplete' && ev.response && typeof ev.response === 'object') {
+        finished = true;
         const r = ev.response as Record<string, unknown>;
         const usage = (r.usage ?? {}) as Record<string, unknown>;
         if (Object.keys(usage).length) ({ input: inputTokens, output: outputTokens, cacheRead: cachedTokens, cacheWrite: cacheWriteTokens } = anthropicUsage(usage));
@@ -905,6 +948,7 @@ export class ResponsesBridge {
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
+        touch();
         buf += dec.decode(value, { stream: true });
         const lines = buf.split('\n');
         buf = lines.pop() ?? '';
@@ -918,7 +962,10 @@ export class ResponsesBridge {
           } catch {}
         }
       }
+    } catch (err) {
+      failure ??= { code: 'stream_interrupted', message: 'Upstream stream was interrupted' + (err instanceof Error && err.name === 'AbortError' ? ' (no data for too long)' : '') + '. The answer is incomplete.' };
     } finally {
+      if (!failure && !finished) failure = { code: 'stream_interrupted', message: 'Upstream stream ended before the answer was complete.' };
       closeText();
       for (const tracked of toolBlocks.values()) {
         if (!tracked.closed) {
@@ -957,9 +1004,10 @@ export function routeLogWriter(file: string, maxBytes = ROUTE_LOG_MAX_BYTES): (e
     try {
       if (size < 0) { try { size = statSync(file).size; } catch { size = 0; } }
       const line = JSON.stringify(entry) + '\n';
-      if (size + line.length > maxBytes) { try { renameSync(file, file + '.1'); } catch { /* nothing to rotate */ } size = 0; }
+      const bytes = Buffer.byteLength(line);
+      if (size + bytes > maxBytes) { try { renameSync(file, file + '.1'); } catch { /* nothing to rotate */ } size = 0; }
       appendFileSync(file, line, { mode: 0o600 });
-      size += Buffer.byteLength(line);
+      size += bytes;
     } catch { /* logging never breaks a request */ }
   };
 }

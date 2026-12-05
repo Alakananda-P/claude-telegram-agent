@@ -4,7 +4,7 @@ import type { Buttons } from './ui.js';
 import type { StateStore } from './state.js';
 import { Agent, fetch, FormData } from 'undici';
 import type { LookupFunction } from 'node:net';
-import { telegramChunks } from './formatting.js';
+import { telegramChunks, hasMarkdownTable, RICH_MESSAGE_MAX } from './formatting.js';
 
 export function createTelegramDispatcher(lookup?: LookupFunction): Agent {
   // Render's dual-stack fetch attempted an unreachable IPv6 path after the
@@ -19,7 +19,7 @@ export class TelegramError extends Error {
 }
 
 /** telegram_call: owner-chat-only Bot API methods. Admin, webhook/update, payment, business and profile methods are never reachable (profile edits go through set_bot_profile approval). */
-export const TELEGRAM_CALL_METHODS = ['sendMessage', 'editMessageText', 'editMessageCaption', 'editMessageReplyMarkup', 'setMessageReaction', 'pinChatMessage', 'unpinChatMessage', 'unpinAllChatMessages', 'forwardMessage', 'copyMessage', 'forwardMessages', 'copyMessages', 'sendPhoto', 'sendDocument', 'sendVideo', 'sendAudio', 'sendVoice', 'sendAnimation', 'sendVideoNote', 'sendMediaGroup', 'sendSticker', 'sendPoll', 'stopPoll', 'sendDice', 'sendLocation', 'sendVenue', 'sendContact', 'sendChatAction', 'setMyCommands', 'getMyCommands', 'deleteMyCommands', 'setChatMenuButton', 'getChatMenuButton', 'getMe', 'getChat', 'getUserProfilePhotos', 'getFile'];
+export const TELEGRAM_CALL_METHODS = ['sendMessage', 'sendRichMessage', 'editMessageText', 'editMessageCaption', 'editMessageReplyMarkup', 'setMessageReaction', 'pinChatMessage', 'unpinChatMessage', 'unpinAllChatMessages', 'forwardMessage', 'copyMessage', 'forwardMessages', 'copyMessages', 'sendPhoto', 'sendDocument', 'sendVideo', 'sendAudio', 'sendVoice', 'sendAnimation', 'sendVideoNote', 'sendMediaGroup', 'sendSticker', 'sendPoll', 'stopPoll', 'sendDice', 'sendLocation', 'sendVenue', 'sendContact', 'sendChatAction', 'setMyCommands', 'getMyCommands', 'deleteMyCommands', 'setChatMenuButton', 'getChatMenuButton', 'getMe', 'getChat', 'getUserProfilePhotos', 'getFile'];
 const NO_CHAT_METHODS = new Set(['getMe', 'getFile', 'getUserProfilePhotos', 'setMyCommands', 'getMyCommands', 'deleteMyCommands']);
 export class TelegramCallError extends Error {}
 function cleanStrings(value: unknown, secrets: string[]): unknown {
@@ -127,6 +127,8 @@ export function profilePhotoKind(name: string): 'static' | 'animated' {
 
 export class Telegram {
   timeline?: StateStore;
+  /** Native rich-message tables (sendRichMessage); switched off for the process if the Bot API does not know the method. */
+  richTables = true;
   private uiWork: Promise<unknown> = Promise.resolve();
   private clearing?: Promise<void>;
   constructor(private token: string, private secrets: string[], private base = 'https://api.telegram.org', private dispatcher = telegramDispatcher) {}
@@ -173,7 +175,14 @@ export class Telegram {
   }
 
   async send(chat: number, text: string): Promise<void> {
-    const parts = telegramChunks(redact(text, [this.token, ...this.secrets]));
+    const safe = redact(text, [this.token, ...this.secrets]);
+    // W49-12: a reply with a markdown table goes out as one native rich message (real table, headings, lists).
+    // If Telegram refuses it, the reply falls back to the classic HTML chunks below; nothing is lost.
+    if (this.richTables && hasMarkdownTable(safe) && safe.length <= RICH_MESSAGE_MAX) {
+      try { await this.call('sendRichMessage', { chat_id: chat, rich_message: { markdown: safe, skip_entity_detection: true } }); return; }
+      catch (error) { if (!(error instanceof TelegramError) || ![400, 404].includes(error.code)) throw error; if (error.code === 404) this.richTables = false; }
+    }
+    const parts = telegramChunks(safe);
     for (let i = 0; i < parts.length; i++) {
       const payload = { chat_id: chat, link_preview_options: { is_disabled: true } };
       try { await this.call('sendMessage', { ...payload, text: parts[i].html, parse_mode: 'HTML' }); }

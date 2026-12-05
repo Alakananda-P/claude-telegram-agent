@@ -26,6 +26,13 @@ export function maskValue(value: string): string {
   return chars.length > 8 ? `"${chars.slice(0, 4).join('')}…" (${chars.length} chars)` : `(${chars.length} chars, hidden)`;
 }
 
+/** Fix 8: settings that are not secrets but decide who controls the bot or how it runs; the owner must see their full value. */
+export const PLAIN_KEYS = new Set(['TELEGRAM_OWNER_ID', 'CLAUDE_PERMISSION_MODE', 'CLAUDE_MODEL', 'ALLOWED_MODEL_FAMILIES', 'DATA_DIR', 'GITHUB_REPOSITORY', 'BACKUP_REPOSITORY', 'AUTO_DEPLOY_TRIGGER', 'MAX_TURNS']);
+/** The panel text for one value: plain keys in full (when short and printable), everything else masked. */
+export function panelValue(key: string, value: string): string {
+  return PLAIN_KEYS.has(key) && value.length <= 200 && !/[\p{Cc}]/u.test(value) ? JSON.stringify(value) : maskValue(value);
+}
+
 export class RenderEnvClient {
   constructor(private token: string, private serviceId: string, private http: RenderHttp = fetch as unknown as RenderHttp, private timeoutMs = 30_000) {}
   private async call(path: string, method = 'GET', body?: unknown, allow: number[] = []): Promise<{ status: number; data: unknown }> {
@@ -108,8 +115,8 @@ export class RenderEnvApprovals {
     this.prune();
     if (this.pending.size >= 5) throw new RenderEnvError('Five Render env approvals are already waiting for the owner. Wait for a decision or for them to expire (30 minutes).');
     const token = randomBytes(8).toString('hex'), scope = 'renv-' + token.slice(0, 8);
-    const lines = changes.map(c => (c.action === 'set' ? `• Set ${c.key} = ${maskValue(c.value!)}` : `• Delete ${c.key}`) + (STARTUP_KEYS.has(c.key) ? ' (warning: the bot needs this to start)' : ''));
-    const text = `Change Render environment variables?\n\n${lines.join('\n')}\n\nReason: ${why}\n\nValues are masked. Nothing changes until you tap Apply. "Apply + redeploy" redeploys the live version so the bot restarts with the new values (running work stops); "Apply only" takes effect at the next deploy. Expires in 30 minutes.`;
+    const lines = changes.map(c => (c.action === 'set' ? `• Set ${c.key} = ${panelValue(c.key, c.value!)}` : `• Delete ${c.key}`) + (STARTUP_KEYS.has(c.key) ? ' (warning: the bot needs this to start)' : ''));
+    const text = `Change Render environment variables?\n\n${lines.join('\n')}\n\nReason: ${why}\n\nSecret values are masked; control settings are shown in full. Nothing changes until you tap Apply. "Apply + redeploy" redeploys the live version so the bot restarts with the new values (running work stops); "Apply only" takes effect at the next deploy. Expires in 30 minutes.`;
     const buttons: Buttons = [[button('Apply only', 'renvapply ' + token), button('Apply + redeploy', 'renvdeploy ' + token)], [button('Cancel', 'renvno ' + token)]];
     const request: Pending = { token, changes: changes.map(c => ({ key: c.key, action: c.action, ...(c.action === 'set' ? { value: c.value } : {}) })), reason: why, expires: this.now() + RENDER_ENV_TTL_MS, scope };
     this.pending.set(token, request);

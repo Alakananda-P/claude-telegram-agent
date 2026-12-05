@@ -218,15 +218,44 @@ export class ClaudeRunner implements Runner {
         ...(request.workspace ? { workspace: workspaceServer({ ...request.workspace, secrets: configSecrets(this.config) }) } : {}),
       }, allowedTools: allowed, strictMcpConfig: true,
       persistSession: true, maxTurns: this.config.maxTurns,
-      hooks: { PreToolUse: [{ hooks: [async event => {
+      hooks: {
+       // Fix 4: a helper is bound to its spawn's settings when it starts, and released when it stops.
+       SubagentStart: [{ hooks: [async event => {
+        if (event.hook_event_name !== 'SubagentStart') return {};
+        if (!helperRuns.has(event.agent_id)) helperRuns.set(event.agent_id, pendingRuns.get(event.agent_type)?.shift() ?? resolveRun(library.helpers.find(h => h.name === event.agent_type), event.agent_type, {}, this.config.maxTurns));
+        return {};
+       }] }],
+       SubagentStop: [{ hooks: [async event => {
+        if (event.hook_event_name === 'SubagentStop') { const run = helperRuns.get(event.agent_id); if (run) run.stopped = true; }
+        return {};
+       }] }],
+       PostToolUseFailure: [{ hooks: [async event => {
+        // A spawn that never started must not leave its settings for the next copy.
+        if (event.hook_event_name === 'PostToolUseFailure' && event.tool_name === 'Agent' && !(event as { agent_id?: string }).agent_id) {
+          const type = (event.tool_input as { subagent_type?: unknown } | undefined)?.subagent_type;
+          if (typeof type === 'string') { pendingRuns.delete(type); helperSettings.delete(type); }
+        }
+        return {};
+       }] }],
+       PreToolUse: [{ hooks: [async event => {
         if (event.hook_event_name !== 'PreToolUse') return {};
         const helperId = (event as { agent_id?: string }).agent_id;
+        if (request.projects?.pending() && !projectToolAllowedDuringChange(event.tool_name)) {
+          return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,
+            permissionDecisionReason: 'A project change is pending. Finish this turn so the host can change the real working folder. Do not execute or repeat work in the old folder. Use cancel_project_switch to cancel the pending change.' } };
+        }
+        if (repairingResponse) return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: 'Answer the pending owner message from existing context; this response correction cannot repeat actions or run additional tools.' } };
         // Helper spawn: read the parent's [[helper ...]] line, record the settings, strip the line from the prompt.
         if (!helperId && event.tool_name === 'Agent' && event.tool_input && typeof event.tool_input === 'object') {
           const input = event.tool_input as Record<string, unknown>;
           const type = typeof input.subagent_type === 'string' ? input.subagent_type : '';
           const def = library.helpers.find(h => h.name === type);
           if (def && typeof input.prompt === 'string') {
+            // One copy of a helper at a time: the bridge routes by helper name, so two live copies would share one model.
+            if (pendingRuns.get(type)?.length || [...helperRuns.values()].some(r => r.name === type && !r.stopped)) {
+              return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,
+                permissionDecisionReason: `A ${type} helper is already running. Only one copy of each helper runs at a time (each copy needs its own model setting). Wait for it, or use a different helper.` } };
+            }
             const line = parseSpawnLine(input.prompt);
             const { prompt, problems } = line;
             const spawn = { ...(helperQueue.take(type) ?? {}), ...line.spawn };
@@ -241,8 +270,9 @@ export class ClaudeRunner implements Runner {
         if (helperId) {
           const agentType = (event as { agent_type?: string }).agent_type ?? '';
           let run = helperRuns.get(helperId);
-          if (!run && library.helpers.some(h => h.name === agentType)) {
-            run = pendingRuns.get(agentType)?.shift() ?? resolveRun(library.helpers.find(h => h.name === agentType), agentType, {}, this.config.maxTurns);
+          // Any sub-agent (library helper or built-in such as general-purpose) gets the helper limits.
+          if (!run) {
+            run = pendingRuns.get(agentType)?.shift() ?? resolveRun(library.helpers.find(h => h.name === agentType), agentType || 'sub-agent', {}, this.config.maxTurns);
             helperRuns.set(helperId, run);
           }
           if (run) {
@@ -257,12 +287,8 @@ export class ClaudeRunner implements Runner {
           }
         }
         // W48-FULL: protectedInput guard removed — bot has full access to all files including Google OAuth credentials.
-        if (event.hook_event_name === 'PreToolUse' && request.projects?.pending() && !projectToolAllowedDuringChange(event.tool_name)) {
-          return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,
-            permissionDecisionReason: 'A project change is pending. Finish this turn so the host can change the real working folder. Do not execute or repeat work in the old folder. Use cancel_project_switch to cancel the pending change.' } };
-        }
-        const blockedBackground = executionDenied && event.hook_event_name === 'PreToolUse' && event.tool_name === 'mcp__workspace__start_background_job';
-        return repairingResponse || blockedBackground ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: repairingResponse ? 'Answer the pending owner message from existing context; this response correction cannot repeat actions or run additional tools.' : 'Native execution was denied. Background execution cannot be used to bypass that denial.' } } : {};
+        const blockedBackground = executionDenied && event.tool_name === 'mcp__workspace__start_background_job';
+        return blockedBackground ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: 'Native execution was denied. Background execution cannot be used to bypass that denial.' } } : {};
       }] }] },
       abortController: attempt,
       env: bridge.env,

@@ -1,0 +1,50 @@
+diff --git a/Dockerfile b/Dockerfile
+index 1d16e92..9f49e2b 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -19,7 +19,8 @@ COPY docker-entrypoint.sh /usr/local/bin/telegram-agent-entrypoint
+ RUN chmod 755 /usr/local/bin/telegram-agent-entrypoint && mkdir -p /data
+ ENV NODE_ENV=production DATA_DIR=/data HOME=/data/home \
+     VIRTUAL_ENV=/data/venv \
+-    PATH=/data/venv/bin:/data/home/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
++    PATH=/data/venv/bin:/data/home/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
++    AGENT_PATH=/data/venv/bin:/data/home/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ # Root is used only for mounted-volume ownership, then entrypoint drops to node.
+ ENTRYPOINT ["/usr/local/bin/telegram-agent-entrypoint"]
+-CMD ["node", "dist/main.js"]
++CMD ["/usr/local/bin/node", "dist/main.js"]
+diff --git a/docker-entrypoint.sh b/docker-entrypoint.sh
+index e824a4f..82ddc9c 100644
+--- a/docker-entrypoint.sh
++++ b/docker-entrypoint.sh
+@@ -1,6 +1,12 @@
+ #!/bin/sh
+ set -eu
+ umask 077
++# Fix 2: root steps below use only root-owned system folders. /data/venv/bin and
++# ~/.npm-global/bin are writable by the worker, so they come back only after root
++# is dropped (gosu/tini/node are called by absolute path).
++AGENT_PATH="${AGENT_PATH:-$PATH}"
++PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
++export PATH
+ 
+ # Fixed, explicitly scoped mount. Never chown recursively or follow symlinks.
+ if [ "${DATA_DIR:-/data}" != /data ]; then
+@@ -20,13 +26,13 @@ for target in /data /data/home /data/claude /data/bot /data/workspaces /data/ven
+ done
+ if [ "$(id -u)" = 0 ]; then
+   if [ ! -x /data/venv/bin/python ]; then
+-    gosu node python3 -m venv /data/venv
++    /usr/sbin/gosu node /usr/bin/python3 -m venv /data/venv
+   fi
+   # Run the signal-forwarding init with the same UID as the worker. Render may
+   # restrict CAP_KILL, so a root tini cannot reliably signal a gosu child.
+-  exec gosu node /usr/bin/tini -g -- "$@"
++  exec /usr/sbin/gosu node /usr/bin/env PATH="$AGENT_PATH" /usr/bin/tini -g -- "$@"
+ fi
+ if [ ! -x /data/venv/bin/python ]; then
+-  python3 -m venv /data/venv
++  /usr/bin/python3 -m venv /data/venv
+ fi
+-exec /usr/bin/tini -g -- "$@"
++exec /usr/bin/env PATH="$AGENT_PATH" /usr/bin/tini -g -- "$@"

@@ -6,14 +6,15 @@ import path from 'node:path';
 import { z } from 'zod';
 import type { Config } from './config.js';
 import type { StateStore } from './state.js';
-import { safeFile } from './safety.js';
+import { safeFile, systemBinary } from './safety.js';
 
 export class TranscriptionError extends Error {}
 export type AudioProbe = (file: string, signal?: AbortSignal) => Promise<{ durationSeconds: number; hasAudio: boolean }>;
 const exec = promisify(execFile);
+const FFPROBE_BIN = systemBinary('ffprobe');
 export const probeAudio: AudioProbe = async (file, signal) => {
   try {
-    const { stdout } = await exec('ffprobe', ['-v', 'error', '-protocol_whitelist', 'file,pipe', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', file], { signal, timeout: 15000, maxBuffer: 100000 });
+    const { stdout } = await exec(FFPROBE_BIN, ['-v', 'error', '-protocol_whitelist', 'file,pipe', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', file], { signal, timeout: 15000, maxBuffer: 100000 });
     const data = JSON.parse(stdout); const durationSeconds = Number(data.format?.duration);
     if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) throw new Error();
     return { durationSeconds, hasAudio: data.streams?.some((s: { codec_type?: string }) => s.codec_type === 'audio') === true };
@@ -79,10 +80,12 @@ export class Transcriber {
     // Claude can deliver them on request, without cluttering every voice instruction.
     const dir = path.join(root, 'transcripts'); await mkdir(dir, { recursive: true });
     if ((await lstat(dir)).isSymbolicLink()) throw new TranscriptionError('Transcript directory must not be a symlink.');
-    const stem = 'transcripts/' + path.basename(file, path.extname(file)).slice(0, 64).replace(/[^A-Za-z0-9_-]/g, '_') + '-' + randomUUID().slice(0, 8);
+    // Fix 10: one transcript pair per media file and content: a cache hit reuses it instead of writing new copies.
+    const stem = 'transcripts/' + path.basename(file, path.extname(file)).slice(0, 64).replace(/[^A-Za-z0-9_-]/g, '_') + '-' + hash.slice(0, 8);
     const transcriptFile = stem + '.txt'; const metadataFile = stem + '.json';
-    await writeFile(path.join(root, transcriptFile), data.transcript.text, { flag: 'wx', mode: 0o600 });
-    await writeFile(path.join(root, metadataFile), JSON.stringify({ provider: 'ElevenLabs', model: 'scribe_v2', source: relative, ...data }, null, 2), { flag: 'wx', mode: 0o600 });
+    const exists = async (f: string) => { try { return (await lstat(path.join(root, f))).isFile(); } catch { return false; } };
+    if (!(await exists(transcriptFile))) await writeFile(path.join(root, transcriptFile), data.transcript.text, { flag: 'wx', mode: 0o600 });
+    if (!(await exists(metadataFile))) await writeFile(path.join(root, metadataFile), JSON.stringify({ provider: 'ElevenLabs', model: 'scribe_v2', source: relative, ...data }), { flag: 'wx', mode: 0o600 });
     return { text: data.transcript.text, language: data.transcript.language_code, durationSeconds: data.durationSeconds, provider: 'ElevenLabs', model: 'scribe_v2', cached,
       hasSpeech: !!data.transcript.text.trim() && (!data.transcript.words?.length || data.transcript.words.some(w => w.type === 'word' && !!w.text.trim())), transcriptFile, metadataFile };
   }

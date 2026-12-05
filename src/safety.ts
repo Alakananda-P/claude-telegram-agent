@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { lstat, realpath, readFile } from 'node:fs/promises';
+import { accessSync, constants as fsConstants } from 'node:fs';
 
 interface TelegramFile { file_id: string; file_name?: string; file_size?: number; mime_type?: string }
 interface TelegramVideo extends TelegramFile { width?: number; height?: number; duration?: number; thumbnail?: { file_id: string } }
@@ -11,6 +12,8 @@ export interface Message {
   reply_to_message?: Message;
   chat: { id: number; type: string };
   text?: string; caption?: string;
+  /** Bot API 10.1 rich message (W49-11); its text is read when the message has no plain text. */
+  rich_message?: { blocks?: unknown[] };
   document?: TelegramFile;
   voice?: TelegramFile & { duration?: number };
   audio?: TelegramFile & { duration?: number; title?: string; performer?: string };
@@ -175,3 +178,9 @@ export async function sendableFile(root: string, relative: string, secrets: stri
 export function detectTokens(text: string): string[] { return TOKEN_PATTERNS.filter(([, re]) => { re.lastIndex = 0; return re.test(text); }).map(([name]) => name); }
 /** The text with every recognizable token replaced by a label, for archives and previews. */
 export function maskTokens(text: string): string { return TOKEN_PATTERNS.reduce((t, [name, re]) => t.replace(re, `[hidden ${name}]`), text); }
+
+/** Fix 2: host-run tools resolve from root-owned system folders, never from the agent-writable PATH entries (/data/venv/bin, ~/.npm-global/bin). */
+export function systemBinary(name: string, dirs = ['/usr/bin', '/bin', '/usr/local/bin']): string {
+  for (const dir of dirs) { const file = path.join(dir, name); try { accessSync(file, fsConstants.X_OK); return file; } catch { /* try next */ } }
+  return name;
+}

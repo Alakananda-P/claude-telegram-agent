@@ -155,3 +155,23 @@ test('IPv4 transport preserves document upload and file download payloads', asyn
   assert.match(uploaded[0], /contents/);
   assert.equal((await tg.download('file-id')).toString(), 'contents');
 });
+
+test('W49-12: a reply with a markdown table is sent as one native rich message; a refusal falls back to HTML chunks', async t => {
+  const received: { url: string; body: any }[] = []; let refuse = false;
+  const server = createServer(async (req, res) => {
+    let data = ''; for await (const part of req) data += part;
+    received.push({ url: req.url!, body: JSON.parse(data) }); res.setHeader('Content-Type', 'application/json');
+    if (refuse && req.url!.endsWith('/sendRichMessage')) { res.statusCode = 400; res.end(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: rich message is invalid' })); return; }
+    res.end(JSON.stringify({ ok: true, result: { message_id: 1 } }));
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r)); t.after(() => server.close());
+  const tg = new Telegram('test-token', ['top-secret'], `http://127.0.0.1:${(server.address() as { port: number }).port}`);
+  const reply = 'Totals\n\n| Party | Amount |\n|---|---|\n| A | top-secret |';
+  await tg.send(123, reply);
+  assert.equal(received.length, 1); assert.equal(received[0].url, '/bottest-token/sendRichMessage');
+  assert.equal(received[0].body.rich_message.markdown, 'Totals\n\n| Party | Amount |\n|---|---|\n| A | [REDACTED] |');
+  await tg.send(123, 'plain reply'); assert.equal(received.at(-1)!.url, '/bottest-token/sendMessage');
+  refuse = true; await tg.send(123, reply);
+  assert.equal(received.at(-2)!.url, '/bottest-token/sendRichMessage'); assert.equal(received.at(-1)!.url, '/bottest-token/sendMessage');
+  assert.match(received.at(-1)!.body.text, /<pre>/, 'fallback keeps the classic monospace table');
+});

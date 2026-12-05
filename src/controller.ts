@@ -11,7 +11,7 @@ import { PAUSE_API_KINDS } from './recovery.js';
 import { apiFailureMessage, apiReason, apiRerunNote, apiToolsUsedMessage, planApiRetry, recoverableApiKind, sideEffectTool, MAX_SAVED_TASKS, SAVED_TASK_MAX_AGE_MS, type ApiPlan } from './api-pause.js';
 import type { CrashJournal, PreviousRun } from './crash-journal.js';
 import { StateStore, StateSaveError, noteMessageId } from './state.js';
-import { authorized, projectName, redact, privatePreview, safeFile, safeJson, sendableFile, secretPath, detectTokens, maskTokens, PathAccessError, type Message, type Callback } from './safety.js';
+import { authorized, projectName, redact, privatePreview, safeFile, safeJson, sendableFile, secretPath, systemBinary, detectTokens, maskTokens, PathAccessError, type Message, type Callback } from './safety.js';
 import { BRAIN_MODELS, EFFORTS, claudeSettings, effectiveSettings, familyOf, familySettings, isBrainModel, mapLegacyClaudeToPerplexity, modelLabel, settingsFamily, settingsLabel, supportsFast, type AgentSettings, type Effort } from './settings.js';
 import { ModelCatalog, type CatalogModel } from './models.js';
 import { PriceBook } from './pricing.js';
@@ -43,6 +43,10 @@ import { Games, type PlayInput } from './games.js';
 import type { PollAnswer } from './polling.js';
 import { GoogleSuite } from './google-more.js';
 import type { GoogleToolContext } from './google-tools.js';
+import { richMessageText } from './formatting.js';
+const GIT_BIN = systemBinary('git');
+/** The only push destination for a bot upgrade (anchored: no prefix host can hide in front). */
+const UPGRADE_REMOTE = /^(?:https:\/\/github\.com\/|git@github\.com:)Alakananda-P\/claude-telegram-agent(?:\.git)?$/i;
 
 interface ProjectChange { action: 'switch' | 'archive' | 'trash'; project: string; continueTask?: string }
 interface ProfileRequest { id: string; change: ProfileChange; summary: string; expires: number }
@@ -386,20 +390,34 @@ export class Controller {
     if (!this.config.upgradeGithubToken || !this.config.upgradeRenderToken || !this.config.upgradeRenderServiceId) throw new ProjectError('Bot upgrade publishing is not configured by the owner.');
     const repo = path.resolve(root, directory), prefix = root.endsWith(path.sep) ? root : root + path.sep;
     if (!repo.startsWith(prefix)) throw new ProjectError('Upgrade repository must be inside the current project.');
-    const git = async (args: string[], env?: NodeJS.ProcessEnv) => (await run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, env, timeout: 120_000, maxBuffer: 200_000 })).stdout.trimEnd();
+    const git = async (args: string[], env?: NodeJS.ProcessEnv) => (await run(GIT_BIN, ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, env, timeout: 120_000, maxBuffer: 200_000 })).stdout.trimEnd();
     try {
+      // Fix 3: the clone must be exactly the live main plus uncommitted allowed edits, pushed to the fixed GitHub URL.
       const remote = await git(['config', '--get', 'remote.origin.url']);
-      if (!/github\.com[/:]Alakananda-P\/claude-telegram-agent(?:\.git)?$/i.test(remote)) throw new Error('remote');
-      const raw = await git(['status', '--porcelain']);
-      const files = raw.split(/\r?\n/).filter(Boolean).map(row => row.slice(3).replaceAll('\\', '/'));
-      if (!files.length || files.some(file => !/^(src|tests|docs)\/|^(README\.md)$/i.test(file) || /(^|\/)(\.env|credentials?|secrets?)(\.|\/|$)/i.test(file))) throw new Error('files');
-      await git(['add', '--', 'src', 'tests', 'docs', 'README.md']);
+      if (!UPGRADE_REMOTE.test(remote)) throw new Error('remote');
+      const pushUrls = (await git(['config', '--get-all', 'remote.origin.pushurl']).catch(() => '')).split(/\r?\n/).filter(Boolean);
+      if (pushUrls.some(url => !UPGRADE_REMOTE.test(url))) throw new Error('pushurl');
+      const raw = await git(['status', '--porcelain', '--no-renames', '--untracked-files=all']);
+      const files = raw.split(/\r?\n/).filter(Boolean).map(row => row.slice(3).replace(/^"|"$/g, '').replaceAll('\\', '/'));
+      if (!files.length || files.some(file => !/^(src|tests|docs)\/|^(README\.md)$/i.test(file) || /(^|\/)(\.env|credentials?|secrets?)(\.|\/|$)/i.test(file) || file.split('/').includes('..'))) throw new Error('files');
+      const secrets = configSecrets(this.config).filter(v => v.length >= 12);
+      for (const file of files) {
+        const text = await readFile(path.join(repo, file), 'utf8').catch(() => '');
+        if (secrets.some(v => text.includes(v))) throw new Error('secret');
+      }
+      await git(['add', '--', ...files]);
       await git(['-c', 'user.name=Telegram Bot Upgrade', '-c', 'user.email=bot-upgrade@localhost', 'commit', '-m', 'Owner-approved bot upgrade']);
       const commit = await git(['rev-parse', 'HEAD']);
       const askpass = path.join(this.config.dataDir, 'bot', `git-askpass-${randomUUID()}.cjs`);
       await writeFile(askpass, "#!/usr/bin/env node\nprocess.stdout.write(/username/i.test(process.argv.at(-1)||'') ? 'x-access-token' : (process.env.BOT_UPGRADE_GITHUB_TOKEN || ''));", { mode: 0o700 });
       await chmod(askpass, 0o700);
-      try { await git(['push', 'origin', 'HEAD:main'], { ...process.env, GIT_ASKPASS: askpass, GIT_TERMINAL_PROMPT: '0', BOT_UPGRADE_GITHUB_TOKEN: this.config.upgradeGithubToken }); }
+      const auth = { ...process.env, GIT_ASKPASS: askpass, GIT_TERMINAL_PROMPT: '0', BOT_UPGRADE_GITHUB_TOKEN: this.config.upgradeGithubToken };
+      try {
+        // Fix 3: only the one new commit leaves the machine: its parent must be the official main as it is now.
+        const remoteMain = (await git(['ls-remote', 'origin', 'refs/heads/main'], auth)).split(/\s+/)[0];
+        if (!/^[0-9a-f]{40}$/.test(remoteMain) || await git(['rev-parse', 'HEAD~1']) !== remoteMain) { await git(['reset', '--soft', 'HEAD~1']); throw new Error('base'); }
+        await git(['push', 'origin', 'HEAD:main'], auth);
+      }
       finally { await unlink(askpass).catch(() => {}); }
       const request: UpgradeRequest = { id: randomUUID().slice(0, 8), repo, commit, summary: summary.trim(), files, expires: Date.now() + 30 * 60_000 };
       // Finding 1: a newer publish replaces every older Deploy button (they would deploy an older commit).
@@ -407,12 +425,21 @@ export class Controller {
       this.upgradeRequests.set(request.id, request);
       await this.panel(`Bot upgrade ready\n\n${request.summary}\n\nCommit: ${commit.slice(0, 12)}\nChanged: ${files.join(', ')}\n\nCode is pushed, but Render is unchanged. Deploy this upgrade?`, [[button('Deploy upgrade', 'upgradeconfirm ' + request.id), button('Cancel', 'upgradecancel ' + request.id)], ...BACK], 'upgrade-' + request.id);
       return { id: request.id, commit, files };
-    } catch { throw new ProjectError('Bot upgrade could not be published. Verify the official clone, permitted changed files, tests and GitHub access. No Render deployment was started.'); }
+    } catch (error) {
+      const why: Record<string, string> = { remote: 'the clone is not the official GitHub repository', pushurl: 'a push URL points somewhere other than the official repository', base: 'the clone is not at the current main commit (pull first; local commits are never published)', files: 'a changed file is outside src/, tests/, docs/ or README.md', secret: 'a changed file contains a configured secret' };
+      const reason = error instanceof Error ? why[error.message] : undefined;
+      throw new ProjectError('Bot upgrade could not be published' + (reason ? `: ${reason}` : '. Verify the official clone, permitted changed files, tests and GitHub access') + '. No Render deployment was started.');
+    }
   }
 
   /** E1: the change is staged (photo bytes read now) and applied only after the owner taps Approve. */
   async requestProfileChange(root: string, a: { name?: string; description?: string; short_description?: string; photo_file?: string; remove_photo?: boolean }): Promise<{ approvalRequested: true; id: string }> {
     if (!this.messenger.applyProfile) throw new ProjectError('Bot profile changes are unavailable.');
+    // Fix 7: the panel redacts secrets, so text that would be redacted is refused here: the owner approves exactly what is published.
+    const secrets = configSecrets(this.config);
+    for (const text of [a.name, a.description, a.short_description]) {
+      if (text !== undefined && (redact(text, secrets) !== text || detectTokens(text).length)) throw new ProjectError('Profile text looks like it contains a secret or token. Nothing was staged.');
+    }
     const change: ProfileChange = { name: a.name, description: a.description, shortDescription: a.short_description, removePhoto: a.remove_photo || undefined };
     if (a.photo_file) {
       try { profilePhotoKind(a.photo_file); } catch (error) { throw new ProjectError((error as Error).message); }
@@ -802,6 +829,8 @@ export class Controller {
 
   private async dispatch(message: Message): Promise<void> {
     if (!authorized(message, this.config.owner) || this.shuttingDown) return;
+    // W49-11: a forwarded or sent rich message carries no text field; its blocks are read as the task text.
+    if (!message.text && !message.caption && message.rich_message) { const rich = richMessageText(message.rich_message).trim(); if (rich) message = { ...message, text: rich }; }
     const text = message.text?.trim() ?? '';
     const match = /^\/(\w+)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(text);
     const command = match?.[1]?.toLowerCase();

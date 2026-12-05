@@ -4,7 +4,7 @@ import { mkdtemp, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig, configSecrets } from '../src/config.js';
-import { ResponsesBridge, routeLogWriter, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS, OPENAI_SEARCH_MODEL, parseOpenAiSearch, anthropicUsage, isContextOverflow, FAILOVER_MODEL, failoverWorthy } from '../src/bridge.js';
+import { ResponsesBridge, routeLogWriter, MAX_BRIDGE_BODY_BYTES, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS, OPENAI_SEARCH_MODEL, parseOpenAiSearch, anthropicUsage, isContextOverflow, FAILOVER_MODEL, failoverWorthy } from '../src/bridge.js';
 import { BRAIN_MODELS, DEFAULT_BRAIN_MODEL, validSettings } from '../src/settings.js';
 import { StateStore } from '../src/state.js';
 import { Controller } from '../src/controller.js';
@@ -521,4 +521,35 @@ test('bridge route log records which upstream model answered a helper request, a
   for (let i = 0; i < 5; i++) write({ at: 'x', cliModel: 'c', provider: 'openai', model: 'm', ok: true, status: 200 });
   assert.ok((await stat(file)).size <= 400);
   assert.ok((await stat(file + '.1')).size > 0);
+});
+
+test('fix 1: a stream that ends without a terminal event is an error, never a clean end_turn; a complete one still succeeds', async t => {
+  let complete = false;
+  const bridge = new ResponsesBridge(async () => {
+    const events: unknown[] = [{ type: 'response.output_text.delta', delta: 'Half an ans' }];
+    if (complete) events.push({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 2, output_tokens: 3 } } });
+    return new Response(events.map(e => 'data: ' + JSON.stringify(e)).join('\n\n') + '\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+  const origWarn = console.warn; console.warn = () => {}; t.after(() => { console.warn = origWarn; });
+  const baseUrl = await bridge.start(); t.after(() => bridge.stop());
+  const outcomes: boolean[] = [];
+  const reg = bridge.register({ targetModel: 'anthropic/claude-opus-5-5', fast: false, effort: 'high', perplexityApiKey: 'pplx-abcdefghijklmnopqrstuvwxyz', onOutcome: o => outcomes.push(o.ok) });
+  t.after(() => reg.release());
+  const post = () => fetch(`${baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': reg.key, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-opus-5-5', stream: true, max_tokens: 2048, messages: [{ role: 'user', content: 'hi' }] }) });
+  const cut = await (await post()).text();
+  assert.match(cut, /event: error/); assert.equal(cut.includes('message_stop'), false); assert.match(cut, /ended before the answer was complete/);
+  complete = true;
+  const whole = await (await post()).text();
+  assert.match(whole, /"stop_reason":"end_turn"/); assert.match(whole, /message_stop/);
+  assert.deepEqual(outcomes, [false, true]);
+});
+
+test('fix 6: the bridge refuses an oversized body with 413 before buffering it', async t => {
+  let called = 0;
+  const bridge = new ResponsesBridge(async () => { called++; return new Response('{}'); });
+  const baseUrl = await bridge.start(); t.after(() => bridge.stop());
+  const reg = bridge.register({ targetModel: 'gpt-6.2-sol', fast: false, effort: 'high', openaiApiKey: 'sk-test-abcdefghijklmnop' }); t.after(() => reg.release());
+  const res = await fetch(`${baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': reg.key, 'content-type': 'application/json', 'content-length': String(MAX_BRIDGE_BODY_BYTES + 1) }, body: 'x'.repeat(10), duplex: 'half' } as RequestInit).catch(e => e);
+  if (res instanceof Response) assert.equal(res.status, 413);
+  assert.equal(called, 0, 'no upstream call');
 });

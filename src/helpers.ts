@@ -136,7 +136,7 @@ export function parseSpawnLine(prompt: string): { spawn: HelperSpawn; prompt: st
 }
 
 /** The effective settings of one helper run: spawn line over file defaults. */
-export interface HelperRun { name: string; model?: string; effort?: Effort; tools: string[] | 'all'; denied: string[]; maxTurns: number; turns: number }
+export interface HelperRun { name: string; model?: string; effort?: Effort; tools: string[] | 'all'; denied: string[]; maxTurns: number; turns: number; stopped?: boolean }
 
 export function resolveRun(helper: HelperDefinition | undefined, name: string, spawn: HelperSpawn, defaultMaxTurns: number): HelperRun {
   const base = helper?.tools ?? (helper ? READ_ONLY_TOOLS : 'all');
