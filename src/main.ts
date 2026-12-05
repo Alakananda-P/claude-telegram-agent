@@ -22,7 +22,6 @@ import { PriceBook, fetchPricingPage } from './pricing.js';
 import { UpdateClient, updateConfig } from './updater.js';
 import { CrashJournal, type PreviousRun } from './crash-journal.js';
 import { upgradeSelfCheck, updateVerdict } from './upgrade-check.js';
-import { runDiskExport } from './disk-export.js';
 
 /** W48-09: set once the data folder is known; process-level handlers append to it. */
 let journal: CrashJournal | undefined;
@@ -201,9 +200,6 @@ async function main(): Promise<void> {
     console.log('Private Telegram worker started.');
     controller.start();
     keys.start();
-    void runDiskExport(config.dataDir, config.backupEncryptionKey, shutdown.signal).catch(error => {
-      console.error(`Disk export failed: ${error instanceof Error ? error.message : 'unknown error'}`);
-    });
     // Every background timer is unref'd, so an update handler awaiting one of them could let Node
     // exit silently with polling unfinished. This handle keeps the worker alive until shutdown.
     keepAlive = setInterval(() => {}, 2 ** 30);
