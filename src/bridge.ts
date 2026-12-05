@@ -244,6 +244,51 @@ export function isWebSearchRequest(body: Record<string, unknown>): boolean {
 
 export interface SearchHit { title: string; url: string; snippet?: string; date?: string }
 
+export const OPENAI_SEARCH_MODEL = 'gpt-6-luna';
+
+/** OpenAI Responses body for one web search (allowed domains map to filters; blocked domains go into the prompt). */
+export function openAiSearchBody(query: string, tool: Record<string, unknown> | undefined): Record<string, unknown> {
+  const allowed = Array.isArray(tool?.allowed_domains) ? (tool!.allowed_domains as unknown[]).filter((d): d is string => typeof d === 'string').slice(0, 100) : [];
+  const blocked = Array.isArray(tool?.blocked_domains) ? (tool!.blocked_domains as unknown[]).filter((d): d is string => typeof d === 'string').slice(0, 100) : [];
+  return {
+    model: OPENAI_SEARCH_MODEL,
+    tools: [{ type: 'web_search', ...(allowed.length ? { filters: { allowed_domains: allowed } } : {}) }],
+    tool_choice: 'required',
+    include: ['web_search_call.action.sources'],
+    max_output_tokens: 3000,
+    instructions: 'Search the web once for the query and summarize the results briefly with their source URLs.' + (blocked.length ? ' Never use or cite these domains: ' + blocked.join(', ') + '.' : ''),
+    input: query,
+  };
+}
+
+/** Sources and summary text from an OpenAI web_search response; citations first, then other consulted sources. */
+export function parseOpenAiSearch(json: Record<string, unknown>): { hits: SearchHit[]; answer: string } {
+  const hits: SearchHit[] = [];
+  const seen = new Set<string>();
+  const add = (url: unknown, title: unknown) => {
+    if (typeof url !== 'string' || !/^https?:\/\//.test(url)) return;
+    const clean = url.replace(/([?&])utm_source=openai(&|$)/, (_m, a: string, b: string) => (b ? a : '')).replace(/[?&]$/, '');
+    if (seen.has(clean)) return;
+    seen.add(clean);
+    hits.push({ title: typeof title === 'string' && title.trim() ? title.trim() : clean, url: clean });
+  };
+  let answer = '';
+  const output = Array.isArray(json.output) ? json.output as Record<string, unknown>[] : [];
+  for (const item of output) {
+    if (item?.type !== 'message' || !Array.isArray(item.content)) continue;
+    for (const c of item.content as Record<string, unknown>[]) {
+      if (typeof c?.text === 'string') answer += (answer ? '\n' : '') + c.text;
+      for (const a of Array.isArray(c?.annotations) ? c.annotations as Record<string, unknown>[] : []) if (a?.type === 'url_citation') add(a.url, a.title);
+    }
+  }
+  for (const item of output) {
+    if (item?.type !== 'web_search_call') continue;
+    const sources = (item.action as { sources?: unknown } | undefined)?.sources;
+    for (const src of Array.isArray(sources) ? sources as Record<string, unknown>[] : []) add(src?.url, src?.title);
+  }
+  return { hits: hits.slice(0, 10), answer: answer.replace(/\(\[([^\]]+)\]\(([^)]+)\?utm_source=openai\)\)/g, '([$1]($2))') };
+}
+
 /** Last user text of a request, for the web search side query ("Perform a web search for the query: ..."). */
 export function webSearchQuery(body: Record<string, unknown>): string {
   const messages = Array.isArray(body.messages) ? body.messages as { role?: unknown; content?: unknown }[] : [];
@@ -484,43 +529,57 @@ export class ResponsesBridge {
   /** Answers the CLI WebSearch side query with Perplexity Search results in Anthropic server-tool blocks. */
   private async webSearch(body: Record<string, unknown>, res: http.ServerResponse, cliModel: string, stream: boolean, target: BridgeTarget, secrets: string[]): Promise<void> {
     const fail = (status: number, detail: string) => {
-      console.warn('bridge_upstream_error', JSON.stringify({ provider: 'perplexity', model: 'search', status, stream, detail: redact(detail, secrets).slice(0, 300) }));
+      console.warn('bridge_upstream_error', JSON.stringify({ provider: 'bridge', model: 'search', status, stream, detail: redact(detail, secrets).slice(0, 300) }));
       const mapped = anthropicErrorPayload(status, detail, secrets);
       res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
       res.end(JSON.stringify(mapped.body));
     };
-    if (!target.perplexityApiKey) return fail(401, 'Web search needs PERPLEXITY_API_KEY.');
     const query = webSearchQuery(body);
     if (!query) return fail(400, 'Web search query is empty.');
     const tool = (Array.isArray(body.tools) ? body.tools as Record<string, unknown>[] : []).find(t => typeof t?.type === 'string' && String(t.type).startsWith('web_search_'));
-    let hits: SearchHit[];
-    try {
-      const r = await this.fetcher('https://api.perplexity.ai/search', {
-        method: 'POST',
-        headers: { authorization: `Bearer ${target.perplexityApiKey}`, 'content-type': 'application/json' },
-        body: JSON.stringify(perplexitySearchBody(query, tool)),
-        signal: AbortSignal.timeout(60_000),
-      });
-      if (!r.ok) return fail(r.status, await r.text().catch(() => `HTTP ${r.status}`));
-      const json = await r.json() as { results?: unknown };
-      hits = (Array.isArray(json.results) ? json.results : []).flatMap(x => {
-        const h = x as Record<string, unknown>;
-        return typeof h?.url === 'string' && h.url ? [{ title: String(h.title ?? h.url), url: h.url, ...(typeof h.snippet === 'string' ? { snippet: h.snippet } : {}), ...(typeof h.date === 'string' ? { date: h.date } : {}) }] : [];
-      });
-    } catch (err) {
-      return fail(503, err instanceof Error ? err.message : 'Network error');
+    const providers: ('perplexity' | 'openai')[] = [...(target.perplexityApiKey ? ['perplexity' as const] : []), ...(target.openaiApiKey ? ['openai' as const] : [])];
+    if (!providers.length) return fail(401, 'Web search needs PERPLEXITY_API_KEY or OPENAI_API_KEY.');
+    let hits: SearchHit[] | undefined;
+    let answer = '';
+    let usedProvider: 'perplexity' | 'openai' = providers[0];
+    let lastStatus = 503, lastDetail = 'Web search failed';
+    for (const provider of providers) {
+      try {
+        const found = provider === 'perplexity'
+          ? await this.searchPerplexity(query, tool, target.perplexityApiKey!)
+          : await this.searchOpenAi(query, tool, target.openaiApiKey!);
+        if ('status' in found) {
+          lastStatus = found.status; lastDetail = found.detail;
+          console.warn('bridge_upstream_error', JSON.stringify({ provider, model: 'search', status: found.status, stream, detail: redact(found.detail, secrets).slice(0, 300) }));
+          target.onOutcome?.({ provider, model: 'search', ok: false, status: found.status });
+          continue;
+        }
+        hits = found.hits; answer = found.answer ?? ''; usedProvider = provider;
+        break;
+      } catch (err) {
+        lastStatus = 503; lastDetail = err instanceof Error ? err.message : 'Network error';
+        console.warn('bridge_upstream_error', JSON.stringify({ provider, model: 'search', status: 0, stream, detail: redact(lastDetail, secrets).slice(0, 300) }));
+        target.onOutcome?.({ provider, model: 'search', ok: false, status: 0 });
+      }
     }
-    target.onOutcome?.({ provider: 'perplexity', model: 'search', ok: true, status: 200 });
+    if (!hits) {
+      const mapped = anthropicErrorPayload(lastStatus, lastDetail, secrets);
+      res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(mapped.body));
+      return;
+    }
+    target.onOutcome?.({ provider: usedProvider, model: 'search', ok: true, status: 200 });
     const toolId = 'srvtoolu_' + randomBytes(12).toString('hex');
     const results = hits.map(h => ({ type: 'web_search_result', title: h.title, url: h.url, encrypted_content: '', page_age: h.date ?? null }));
     // The CLI keeps only title and url from result blocks, so snippets travel in the text block that follows.
     const summary = hits.length
       ? hits.map((h, i) => `${i + 1}. ${h.title}${h.date ? ` (${h.date})` : ''}\n${h.url}\n${(h.snippet ?? '').replace(/\s+/g, ' ').trim().slice(0, 700)}`).join('\n\n')
       : 'No results found.';
+    const label = usedProvider === 'perplexity' ? 'Perplexity Search' : 'OpenAI web search';
     const content = [
       { type: 'server_tool_use', id: toolId, name: 'web_search', input: { query } },
       { type: 'web_search_tool_result', tool_use_id: toolId, content: results },
-      { type: 'text', text: `Search results for "${query}" (Perplexity Search):\n\n${summary}` },
+      { type: 'text', text: `Search results for "${query}" (${label}):\n\n${answer ? answer.trim().slice(0, 4000) + '\n\nSources:\n' : ''}${summary}` },
     ];
     const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, server_tool_use: { web_search_requests: 1 } };
     const msgId = 'msg_' + randomBytes(12).toString('hex');
@@ -543,6 +602,33 @@ export class ResponsesBridge {
     send('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage });
     send('message_stop', { type: 'message_stop' });
     res.end();
+  }
+
+  private async searchPerplexity(query: string, tool: Record<string, unknown> | undefined, key: string): Promise<{ hits: SearchHit[]; answer?: string } | { status: number; detail: string }> {
+    const r = await this.fetcher('https://api.perplexity.ai/search', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify(perplexitySearchBody(query, tool)),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!r.ok) return { status: r.status, detail: await r.text().catch(() => `HTTP ${r.status}`) };
+    const json = await r.json() as { results?: unknown };
+    return { hits: (Array.isArray(json.results) ? json.results : []).flatMap(x => {
+      const h = x as Record<string, unknown>;
+      return typeof h?.url === 'string' && h.url ? [{ title: String(h.title ?? h.url), url: h.url, ...(typeof h.snippet === 'string' ? { snippet: h.snippet } : {}), ...(typeof h.date === 'string' ? { date: h.date } : {}) }] : [];
+    }) };
+  }
+
+  /** OpenAI built-in web_search through the Responses API (fallback when Perplexity is missing or failing). */
+  private async searchOpenAi(query: string, tool: Record<string, unknown> | undefined, key: string): Promise<{ hits: SearchHit[]; answer?: string } | { status: number; detail: string }> {
+    const r = await this.fetcher('https://api.openai.com/v1/responses', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify(openAiSearchBody(query, tool)),
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!r.ok) return { status: r.status, detail: await r.text().catch(() => `HTTP ${r.status}`) };
+    return parseOpenAiSearch(await r.json() as Record<string, unknown>);
   }
 
   private convertNonStreamResponse(json: Record<string, unknown>, cliModel: string, route: UpstreamRoute, target: BridgeTarget): Record<string, unknown> {

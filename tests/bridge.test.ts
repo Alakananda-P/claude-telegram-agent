@@ -4,7 +4,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig, configSecrets } from '../src/config.js';
-import { ResponsesBridge, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS } from '../src/bridge.js';
+import { ResponsesBridge, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS, OPENAI_SEARCH_MODEL, parseOpenAiSearch } from '../src/bridge.js';
 import { BRAIN_MODELS, DEFAULT_BRAIN_MODEL, validSettings } from '../src/settings.js';
 import { StateStore } from '../src/state.js';
 import { Controller } from '../src/controller.js';
@@ -365,4 +365,52 @@ test('bridge mode resumes the same chat when /model switches between OpenAI and 
   await resilient.run({ prompt: 'two', cwd: dir, session: 'chat-1', resumeContext: 'old', settings: { model: 'gpt-6.2-sol', effort: 'high', fast: false } }, () => {}, abort);
   await resilient.run({ prompt: 'three', cwd: dir, session: 'chat-1', resumeContext: 'old', settings: { model: 'anthropic/claude-opus-5-5', effort: 'high', fast: false } }, () => {}, abort);
   assert.deepEqual(seen, [undefined, 'chat-1', 'chat-1']);
+});
+
+test('bridge WebSearch falls back to OpenAI web_search when Perplexity is missing or failing', async t => {
+  const calls: string[] = [];
+  let pplxDown = true;
+  const openAiReply = {
+    output: [
+      { type: 'web_search_call', action: { type: 'search', query: 'q', sources: [{ url: 'https://github.com/QwenLM/Qwen4' }, { url: 'https://example.org/b' }] } },
+      { type: 'message', content: [{ type: 'output_text', text: 'Released 4 Dec ([github.com](https://github.com/QwenLM/Qwen4?utm_source=openai))', annotations: [{ type: 'url_citation', url: 'https://github.com/QwenLM/Qwen4?utm_source=openai', title: 'QwenLM/Qwen4' }] }] },
+    ],
+  };
+  const bridge = new ResponsesBridge(async (url, init) => {
+    calls.push(String(url));
+    if (String(url).includes('perplexity')) return pplxDown ? new Response('{"error":"out of credits"}', { status: 402 }) : new Response('{"results":[]}', { status: 200 });
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    assert.equal(body.model, OPENAI_SEARCH_MODEL);
+    assert.deepEqual(body.tools, [{ type: 'web_search', filters: { allowed_domains: ['github.com'] } }]);
+    return new Response(JSON.stringify(openAiReply), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  const origWarn = console.warn; console.warn = () => {}; t.after(() => { console.warn = origWarn; });
+  const baseUrl = await bridge.start();
+  t.after(() => bridge.stop());
+  const search = async (target: Parameters<typeof bridge.register>[0]) => {
+    const reg = bridge.register(target);
+    try {
+      const res = await fetch(`${baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': reg.key, 'content-type': 'application/json' }, body: JSON.stringify({
+        model: 'claude-opus-5-5', max_tokens: 1000, messages: [{ role: 'user', content: 'Perform a web search for the query: qwen4' }],
+        tools: [{ type: 'web_search_20250305', name: 'web_search', allowed_domains: ['github.com'] }], tool_choice: { type: 'tool', name: 'web_search' } }) });
+      return { status: res.status, json: await res.json() as { content: { type: string; content?: { url: string }[]; text?: string }[] } };
+    } finally { reg.release(); }
+  };
+  // OpenAI-only setup (no Perplexity key)
+  const onlyOa = await search({ targetModel: 'gpt-6.2-sol', fast: false, effort: 'high', openaiApiKey: 'oa' });
+  assert.equal(onlyOa.status, 200);
+  assert.deepEqual(calls, ['https://api.openai.com/v1/responses']);
+  const urls = onlyOa.json.content[1].content!.map(r => r.url);
+  assert.deepEqual(urls, ['https://github.com/QwenLM/Qwen4', 'https://example.org/b']);
+  assert.match(onlyOa.json.content[2].text!, /OpenAI web search/);
+  assert.equal(onlyOa.json.content[2].text!.includes('utm_source'), false);
+  // Perplexity out of credits -> OpenAI takes over
+  calls.length = 0;
+  const failover = await search({ targetModel: 'anthropic/claude-opus-5-5', fast: false, effort: 'high', openaiApiKey: 'oa', perplexityApiKey: 'px' });
+  assert.equal(failover.status, 200);
+  assert.deepEqual(calls, ['https://api.perplexity.ai/search', 'https://api.openai.com/v1/responses']);
+  // Neither key -> clear error
+  const none = await search({ targetModel: 'anthropic/claude-opus-5-5', fast: false, effort: 'high' });
+  assert.equal(none.status, 401);
+  assert.deepEqual(parseOpenAiSearch({}).hits, []);
 });
