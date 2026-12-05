@@ -28,6 +28,8 @@ import { ResponsesBridge, routeLogWriter } from './bridge.js';
 let journal: CrashJournal | undefined;
 /** A fatal line was already written, so the exit handler adds none. */
 let fatalRecorded = false;
+/** Startup getMe/getWebhookInfo tries on a network error (about 1 minute in total). */
+const STARTUP_TELEGRAM_ATTEMPTS = 6;
 /** SIGTERM/SIGINT arrived: errors while shutting down are not reported as a crash. */
 let shutdownRequested = false;
 
@@ -64,8 +66,20 @@ async function main(): Promise<void> {
   console.log(`Usage ledger ready: sessions=${totals.sessions}; partial=${totals.partial}.`);
   const telegram = new Telegram(config.token, configSecrets(config));
   telegram.timeline = store;
-  await telegram.call('getMe');
-  const webhook = await telegram.call<{ url?: string }>('getWebhookInfo');
+  // A network blip right after a deploy (status 0: Telegram not reachable yet) must not kill the new version:
+  // the startup calls are retried with backoff for about a minute before giving up.
+  const startupCall = async <T,>(method: string): Promise<T> => {
+    for (let attempt = 1; ; attempt++) {
+      try { return await telegram.call<T>(method); }
+      catch (error) {
+        if (!(error instanceof TelegramError) || error.code !== 0 || attempt >= STARTUP_TELEGRAM_ATTEMPTS) throw error;
+        console.warn(`Telegram not reachable at startup (${method}, try ${attempt}/${STARTUP_TELEGRAM_ATTEMPTS}, network ${error.networkCode ?? 'unknown'}); retrying.`);
+        await new Promise(resolve => setTimeout(resolve, Math.min(15_000, 2_000 * 2 ** (attempt - 1))));
+      }
+    }
+  };
+  await startupCall('getMe');
+  const webhook = await startupCall<{ url?: string }>('getWebhookInfo');
   if (webhook.url) throw new Error('This bot already has a webhook. Remove it explicitly or use a dedicated bot before starting polling.');
   const keys = new KeyPool(config, store, messageProbe(ledger));
   await keys.initialize();
