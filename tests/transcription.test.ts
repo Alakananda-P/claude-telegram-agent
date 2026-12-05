@@ -101,3 +101,23 @@ test('W48-01: ELEVENLABS_API_KEYS fail over on 401/403/429/quota, report detail.
   await writeFile(path.join(root, 'uploads', 'voice.ogg'), 'audio three');
   await assert.rejects(service.transcribe(root, 'uploads/voice.ogg'), /HTTP 500, server_error/); assert.equal(used.length, 1);
 });
+
+test('owner 2026-12-05: transcriptions rotate the starting key so one key does not carry all the load', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'stt-rotate-'));
+  const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'test-only', ELEVENLABS_API_KEY: 'eleven-a', ELEVENLABS_API_KEYS: 'eleven-b,eleven-c', DATA_DIR: dir });
+  const used: string[] = []; let fail = false;
+  const fetcher = (async (_url: unknown, init: RequestInit) => {
+    const key = (init.headers as Record<string, string>)['xi-api-key']; used.push(key);
+    if (fail && key === 'eleven-c') return new Response(JSON.stringify({ detail: { status: 'quota_exceeded' } }), { status: 402 });
+    return new Response(JSON.stringify(transcript));
+  }) as typeof fetch;
+  const root = path.join(dir, 'workspaces', 'default'); await mkdir(path.join(root, 'uploads'), { recursive: true });
+  const store = await StateStore.open(path.join(dir, 'bot', 'state.json'));
+  const service = new Transcriber(config, store, fetcher, async () => ({ durationSeconds: 3, hasAudio: true }));
+  for (const n of [1, 2, 3, 4]) { await writeFile(path.join(root, 'uploads', 'voice.ogg'), 'audio ' + n); await service.transcribe(root, 'uploads/voice.ogg'); }
+  assert.deepEqual(used, ['eleven-a', 'eleven-b', 'eleven-c', 'eleven-a']);
+  used.length = 0; fail = true;
+  await writeFile(path.join(root, 'uploads', 'voice.ogg'), 'audio 5'); await service.transcribe(root, 'uploads/voice.ogg');
+  await writeFile(path.join(root, 'uploads', 'voice.ogg'), 'audio 6'); await service.transcribe(root, 'uploads/voice.ogg');
+  assert.deepEqual(used, ['eleven-b', 'eleven-c', 'eleven-a'], 'a key out of credits still falls through to the next one');
+});

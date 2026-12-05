@@ -42,6 +42,13 @@ export class Transcriber {
   lastError?: { kind: string; at: string };
   constructor(private config: Config, private store: StateStore, private fetcher: typeof fetch = fetch, private probe: AudioProbe = probeAudio) {}
   get keys(): string[] { return this.config.elevenLabsKeys?.length ? this.config.elevenLabsKeys : this.config.elevenLabsKey ? [this.config.elevenLabsKey] : []; }
+  private nextKey = 0;
+  /** All keys, starting at the next one in rotation; the start moves on by one for every call. */
+  rotatedKeys(): string[] {
+    const keys = this.keys; if (keys.length < 2) return keys;
+    const start = this.nextKey % keys.length; this.nextKey = (start + 1) % keys.length;
+    return [...keys.slice(start), ...keys.slice(0, start)];
+  }
 
   async transcribe(root: string, relative: string, language?: string, signal?: AbortSignal): Promise<Transcript> {
     signal?.throwIfAborted();
@@ -94,7 +101,9 @@ export class Transcriber {
     const metadata = await this.probe(file, signal);
     if (!metadata.hasAudio) throw new TranscriptionError('This file has no audio stream to transcribe.');
     signal?.throwIfAborted();
-    const keys = this.keys; let raw: unknown; let failure: { status: number; kind: string; detail: string } | undefined;
+    // Owner request (2026-12-05): spread the load. Each transcription starts at the next key in turn
+    // (round robin); on a quota/access/rate failure it still falls through to the remaining keys.
+    const keys = this.rotatedKeys(); let raw: unknown; let failure: { status: number; kind: string; detail: string } | undefined;
     for (let i = 0; i < keys.length; i++) {
       const form = new FormData();
       form.set('file', new Blob([new Uint8Array(bytes)]), path.basename(file));
@@ -109,7 +118,7 @@ export class Transcriber {
       const detail = String((raw as { detail?: { status?: unknown } })?.detail?.status ?? '').replace(/[^a-z0-9_.-]/gi, '').slice(0, 60);
       failure = { status: response.status, kind: keyStatus(response.status, detail), detail };
       this.lastError = { kind: failure.kind + (detail ? ':' + detail : ''), at: new Date().toISOString() };
-      console.warn(JSON.stringify({ event: 'elevenlabs_key_rejected', key: i + 1, of: keys.length, status: response.status, detail: detail || undefined }));
+      console.warn(JSON.stringify({ event: 'elevenlabs_key_rejected', key: this.keys.indexOf(keys[i]) + 1, of: keys.length, status: response.status, detail: detail || undefined }));
       if (!FAILOVER_KINDS.includes(failure.kind)) break;
     }
     if (failure) {
