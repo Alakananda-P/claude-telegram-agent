@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { loadConfig } from '../src/config.js';
-import { HaikuTitles, TITLE_MODEL, TitleAccountingError } from '../src/titles.js';
+import { HaikuTitles, TITLE_MODEL, TitleAccountingError, titlePrompt } from '../src/titles.js';
 import type { QueryFactory } from '../src/agent.js';
 import { UsageLedger } from '../src/usage.js';
 import { SharedMemory } from '../src/memory.js';
@@ -63,4 +63,12 @@ test('memory additions serialize, deduplicate and support exact correction or fo
   assert.doesNotMatch(await memory.read(), /Excel/);
   await assert.rejects(memory.replace('missing', 'x'), /missing/);
   await assert.rejects(memory.remember('do-not-store-secret'), /credentials/);
+});
+
+test('title prompt asks only for a name, never an answer to the conversation', () => {
+  const prompt = titlePrompt([{ role: 'user', text: 'Tally me GST purchase bill import karna h' }]);
+  assert.match(prompt, /^TASK: write a chat title/);
+  assert.match(prompt, /Do not answer/);
+  assert.match(prompt, /<conversation>\n\[\{"role":"user","text":"Tally me GST purchase bill import karna h"\}\]\n<\/conversation>/);
+  assert.ok(titlePrompt(Array.from({ length: 20 }, () => ({ role: 'user', text: 'x'.repeat(5000) }))).length < 7000);
 });
