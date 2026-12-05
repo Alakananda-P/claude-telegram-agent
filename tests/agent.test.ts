@@ -1,3 +1,4 @@
+import { HELPER_TOOL_NAMES } from '../src/helpers.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { SDKMessage, Options } from '@anthropic-ai/claude-agent-sdk';
@@ -87,7 +88,7 @@ for (const resultBeforeSnapshot of [false, true]) test(`background helpers survi
   const steering = new SteeringInput(), events: AgentEvent[] = []; let closed = 0, completed = false;
   const make: QueryFactory = ({ prompt, options }) => {
     assert.equal(options.agentProgressSummaries, true);
-    assert.deepEqual(options.agents!['workspace-audit'].tools, ['Read', 'Glob', 'Grep']);
+    assert.ok(options.agents!['workspace-audit'].disallowedTools!.includes('Agent'), 'helpers can never start helpers');
     return { async *[Symbol.asyncIterator]() {
       const incoming = (prompt as AsyncIterable<import('@anthropic-ai/claude-agent-sdk').SDKUserMessage>)[Symbol.asyncIterator]();
       const first = (await incoming.next()).value!; yield init as SDKMessage;
@@ -521,7 +522,9 @@ test('only registered session and enabled memory tools receive automatic approva
       .run({ prompt: 'x', cwd: '/work', sessions, memoryEnabled }, () => {}, new AbortController());
     assert.ok(options.mcpServers!.sessions);
     assert.equal(Boolean(options.mcpServers!.memory), memoryEnabled);
-    const expected = [...SESSION_TOOL_NAMES, ...(memoryEnabled ? MEMORY_TOOL_NAMES : [])];
+    // The built-in workspace-audit helper always exists, so the helper library tools are always approved too.
+    const expected = [...HELPER_TOOL_NAMES, ...SESSION_TOOL_NAMES, ...(memoryEnabled ? MEMORY_TOOL_NAMES : [])];
+    assert.ok(options.mcpServers!.helpers);
     assert.deepEqual(options.allowedTools, expected);
     const toolOptions = { signal: new AbortController().signal, toolUseID: '1', requestId: '1' };
     for (const name of expected) assert.equal((await options.canUseTool!(name, {}, toolOptions))?.behavior, 'allow');

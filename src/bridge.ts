@@ -12,7 +12,27 @@ export interface BridgeTarget {
   onOutcome?: (info: { provider: 'openai' | 'perplexity'; model: string; ok: boolean; status: number; costUsd?: number }) => void;
   /** Called once per request when a Perplexity model is answered by the OpenAI failover model instead. */
   onFailover?: (info: { from: string; to: string; status: number }) => void;
+  /** Per-helper model/effort chosen by the parent for the current spawn (keyed by helper name). */
+  helpers?: Map<string, { model?: string; effort?: string }>;
 }
+
+/** Helper sub-agents are defined with model `claude-helper-<name>`; the CLI passes that id through to the bridge. */
+export const HELPER_MODEL_PREFIX = 'claude-helper-';
+
+/** The routing target for one request: a helper request runs on the model/effort its parent chose for it. */
+export function helperTarget(target: BridgeTarget, cliModel: string, body: Record<string, unknown>): BridgeTarget {
+  if (!cliModel.startsWith(HELPER_MODEL_PREFIX)) return target;
+  const spec = target.helpers?.get(cliModel.slice(HELPER_MODEL_PREFIX.length));
+  if (!spec) return target;
+  if (spec.effort && body.output_config && typeof body.output_config === 'object') delete (body.output_config as Record<string, unknown>).effort;
+  return { ...target, targetModel: spec.model ?? target.targetModel, effort: spec.effort ?? target.effort, fast: spec.model ? false : target.fast };
+}
+
+/** Requests with a small output budget and no tools (auto-mode safety checks, titles, side queries). */
+export const SMALL_REQUEST_TOKENS = 1024;
+/** Extra output room for reasoning on small requests: reasoning tokens count toward the cap (5 Dec 2026: Opus spent all
+ * 64 safety-check tokens thinking, so auto mode saw an empty verdict and blocked tools as "temporarily unavailable"). */
+export const SMALL_REQUEST_HEADROOM = 512;
 
 interface UpstreamRoute {
   provider: 'openai' | 'perplexity';
@@ -221,7 +241,9 @@ export function buildResponsesRequest(
     : target.effort;
   const thinkingDisabled = (body.thinking as { type?: unknown } | undefined)?.type === 'disabled';
   // Every bridged model accepted 128k output tokens in a live probe (5 Dec 2026); reasoning tokens count toward it.
-  const maxOutputTokens = Math.min(Math.max(Number(body.max_tokens) || 8192, 16), MAX_OUTPUT_TOKENS);
+  const requestedMax = Number(body.max_tokens) || 8192;
+  const small = requestedMax < SMALL_REQUEST_TOKENS && !(Array.isArray(body.tools) && body.tools.length);
+  const maxOutputTokens = Math.min(Math.max(requestedMax + (small ? SMALL_REQUEST_HEADROOM : 0), 16), MAX_OUTPUT_TOKENS);
   const outputConfig = body.output_config && typeof body.output_config === 'object' ? body.output_config as Record<string, unknown> : {};
   const format = (outputConfig.format ?? body.output_format) as { type?: unknown; schema?: unknown } | undefined;
 
@@ -236,7 +258,10 @@ export function buildResponsesRequest(
   if (toolChoice !== undefined && tools.length) payload.tool_choice = toolChoice;
   const forcedTool = toolChoice === 'required' || (!!toolChoice && typeof toolChoice === 'object');
   const skipReasoning = thinkingDisabled || (forcedTool && !route.isOpenAiFamily);
-  if (supportsReasoningEffort(route.model) && !skipReasoning && reqEffort) {
+  if (supportsReasoningEffort(route.model) && small) {
+    // Low effort on every small request: no reasoning parameter still lets Gemini/Kimi think past a 64-token cap.
+    payload.reasoning = { effort: 'low' };
+  } else if (supportsReasoningEffort(route.model) && !skipReasoning && reqEffort) {
     payload.reasoning = { effort: reqEffort };
   }
   if (target.fast && route.isOpenAiFamily && supportsFast(target.targetModel)) {
@@ -462,7 +487,7 @@ export class ResponsesBridge {
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const target = this.lookupTarget(req);
+    let target = this.lookupTarget(req);
     if (!target) {
       const mapped = anthropicErrorPayload(401, 'Unknown bridge session key');
       res.writeHead(401, { 'content-type': 'application/json' });
@@ -487,6 +512,7 @@ export class ResponsesBridge {
 
     const body = await this.readJson(req);
     const cliModel = String(body.model ?? 'claude-opus-5-5');
+    target = helperTarget(target, cliModel, body);
     const stream = body.stream === true;
     const secrets = [target.openaiApiKey ?? '', target.perplexityApiKey ?? ''].filter(Boolean);
     if (isWebSearchRequest(body)) {
