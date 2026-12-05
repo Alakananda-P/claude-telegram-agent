@@ -44,6 +44,7 @@ import type { PollAnswer } from './polling.js';
 import { GoogleSuite } from './google-more.js';
 import type { GoogleToolContext } from './google-tools.js';
 import { richMessageText } from './formatting.js';
+import { reviewDependencies, DependencyReviewError, DEPENDENCY_FILES } from './upgrade-deps.js';
 const GIT_BIN = systemBinary('git');
 /** The only push destination for a bot upgrade (anchored: no prefix host can hide in front). */
 const UPGRADE_REMOTE = /^(?:https:\/\/github\.com\/|git@github\.com:)Alakananda-P\/claude-telegram-agent(?:\.git)?$/i;
@@ -391,6 +392,7 @@ export class Controller {
     const repo = path.resolve(root, directory), prefix = root.endsWith(path.sep) ? root : root + path.sep;
     if (!repo.startsWith(prefix)) throw new ProjectError('Upgrade repository must be inside the current project.');
     const git = async (args: string[], env?: NodeJS.ProcessEnv) => (await run(GIT_BIN, ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, env, timeout: 120_000, maxBuffer: 200_000 })).stdout.trimEnd();
+    let dependencyReason = '';
     try {
       // Fix 3: the clone must be exactly the live main plus uncommitted allowed edits, pushed to the fixed GitHub URL.
       const remote = await git(['config', '--get', 'remote.origin.url']);
@@ -399,7 +401,7 @@ export class Controller {
       if (pushUrls.some(url => !UPGRADE_REMOTE.test(url))) throw new Error('pushurl');
       const raw = await git(['status', '--porcelain', '--no-renames', '--untracked-files=all']);
       const files = raw.split(/\r?\n/).filter(Boolean).map(row => row.slice(3).replace(/^"|"$/g, '').replaceAll('\\', '/'));
-      if (!files.length || files.some(file => !/^(src|tests|docs)\/|^(README\.md)$/i.test(file) || /(^|\/)(\.env|credentials?|secrets?)(\.|\/|$)/i.test(file) || file.split('/').includes('..'))) throw new Error('files');
+      if (!files.length || files.some(file => !(/^(src|tests|docs)\//i.test(file) || file === 'README.md' || DEPENDENCY_FILES.includes(file)) || /(^|\/)(\.env|credentials?|secrets?)(\.|\/|$)/i.test(file) || file.split('/').includes('..'))) throw new Error('files');
       const secrets = configSecrets(this.config).filter(v => v.length >= 12);
       for (const file of files) {
         const text = await readFile(path.join(repo, file), 'utf8').catch(() => '');
@@ -408,6 +410,20 @@ export class Controller {
       await git(['add', '--', ...files]);
       await git(['-c', 'user.name=Telegram Bot Upgrade', '-c', 'user.email=bot-upgrade@localhost', 'commit', '-m', 'Owner-approved bot upgrade']);
       const commit = await git(['rev-parse', 'HEAD']);
+      // Library changes are reviewed from the commit itself (not the working tree, which could change after review):
+      // package.json may change only its dependency lists, every lock entry must be its own npm tarball, and the panel lists each one.
+      let libraries = '';
+      if (files.some(file => DEPENDENCY_FILES.includes(file))) {
+        const show = async (rev: string, file: string) => {
+          const found = await run(GIT_BIN, ['-c', 'core.hooksPath=/dev/null', 'cat-file', '-e', `${rev}:${file}`], { cwd: repo, timeout: 60_000 }).then(() => true, () => false);
+          return found ? (await run(GIT_BIN, ['-c', 'core.hooksPath=/dev/null', 'show', `${rev}:${file}`], { cwd: repo, timeout: 60_000, maxBuffer: 50_000_000 })).stdout : undefined;
+        };
+        try { libraries = reviewDependencies({ pkg: await show('HEAD~1', 'package.json'), lock: await show('HEAD~1', 'package-lock.json') }, { pkg: await show('HEAD', 'package.json'), lock: await show('HEAD', 'package-lock.json') }).warning; }
+        catch (error) { await git(['reset', '--soft', 'HEAD~1']).catch(() => {}); if (error instanceof DependencyReviewError) { dependencyReason = error.message; throw new Error('deps'); } throw error; }
+      }
+      // The panel is built (and length-checked) before anything is pushed: a panel Telegram would refuse must never follow a push.
+      const panelText = `Bot upgrade ready\n\n${libraries ? libraries + '\n\nAgent summary:\n' : ''}${summary.trim()}\n\nCommit: ${commit.slice(0, 12)}\nChanged: ${files.join(', ')}\n\nCode is pushed, but Render is unchanged. Deploy this upgrade?`;
+      if (panelText.length > 4000) { await git(['reset', '--soft', 'HEAD~1']); throw new Error('panel'); }
       const askpass = path.join(this.config.dataDir, 'bot', `git-askpass-${randomUUID()}.cjs`);
       await writeFile(askpass, "#!/usr/bin/env node\nprocess.stdout.write(/username/i.test(process.argv.at(-1)||'') ? 'x-access-token' : (process.env.BOT_UPGRADE_GITHUB_TOKEN || ''));", { mode: 0o700 });
       await chmod(askpass, 0o700);
@@ -423,10 +439,10 @@ export class Controller {
       // Finding 1: a newer publish replaces every older Deploy button (they would deploy an older commit).
       for (const old of [...this.upgradeRequests.keys()]) { this.upgradeRequests.delete(old); await this.dismiss('upgrade-' + old); }
       this.upgradeRequests.set(request.id, request);
-      await this.panel(`Bot upgrade ready\n\n${request.summary}\n\nCommit: ${commit.slice(0, 12)}\nChanged: ${files.join(', ')}\n\nCode is pushed, but Render is unchanged. Deploy this upgrade?`, [[button('Deploy upgrade', 'upgradeconfirm ' + request.id), button('Cancel', 'upgradecancel ' + request.id)], ...BACK], 'upgrade-' + request.id);
+      await this.panel(panelText, [[button('Deploy upgrade', 'upgradeconfirm ' + request.id), button('Cancel', 'upgradecancel ' + request.id)], ...BACK], 'upgrade-' + request.id);
       return { id: request.id, commit, files };
     } catch (error) {
-      const why: Record<string, string> = { remote: 'the clone is not the official GitHub repository', pushurl: 'a push URL points somewhere other than the official repository', base: 'the clone is not at the current main commit (pull first; local commits are never published)', files: 'a changed file is outside src/, tests/, docs/ or README.md', secret: 'a changed file contains a configured secret' };
+      const why: Record<string, string> = { remote: 'the clone is not the official GitHub repository', pushurl: 'a push URL points somewhere other than the official repository', base: 'the clone is not at the current main commit (pull first; local commits are never published)', files: 'a changed file is outside src/, tests/, docs/, README.md, package.json or package-lock.json', deps: 'the library change was refused: ' + dependencyReason.replace(/\.$/, ''), secret: 'a changed file contains a configured secret', panel: 'the Deploy panel would be longer than Telegram allows (shorten the summary or split the upgrade)' };
       const reason = error instanceof Error ? why[error.message] : undefined;
       throw new ProjectError('Bot upgrade could not be published' + (reason ? `: ${reason}` : '. Verify the official clone, permitted changed files, tests and GitHub access') + '. No Render deployment was started.');
     }
