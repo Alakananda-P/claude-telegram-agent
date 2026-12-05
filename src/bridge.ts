@@ -1,7 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { appendFileSync, renameSync, statSync } from 'node:fs';
 import http from 'node:http';
 import { redact } from './safety.js';
 import { isOpenAiBrainModel, supportsFast, supportsReasoningEffort } from './settings.js';
+
+export interface BridgeOutcome { provider: 'openai' | 'perplexity'; model: string; ok: boolean; status: number; costUsd?: number }
+/** One route-log line: the model id the CLI asked for and the upstream model that actually answered. */
+export interface BridgeRouteEntry extends BridgeOutcome { at: string; cliModel: string }
 
 export interface BridgeTarget {
   targetModel: string;
@@ -9,7 +14,7 @@ export interface BridgeTarget {
   effort: string;
   openaiApiKey?: string;
   perplexityApiKey?: string;
-  onOutcome?: (info: { provider: 'openai' | 'perplexity'; model: string; ok: boolean; status: number; costUsd?: number }) => void;
+  onOutcome?: (info: BridgeOutcome) => void;
   /** Called once per request when a Perplexity model is answered by the OpenAI failover model instead. */
   onFailover?: (info: { from: string; to: string; status: number }) => void;
   /** Per-helper model/effort chosen by the parent for the current spawn (keyed by helper name). */
@@ -422,8 +427,17 @@ export class ResponsesBridge {
   private attempts = new Map<string, BridgeTarget>();
   private fetcher: typeof fetch;
 
-  constructor(fetcher: typeof fetch = fetch) {
+  private routeLog?: (entry: BridgeRouteEntry) => void;
+
+  constructor(fetcher: typeof fetch = fetch, routeLog?: (entry: BridgeRouteEntry) => void) {
     this.fetcher = fetcher;
+    this.routeLog = routeLog;
+  }
+
+  /** Reports one upstream outcome to the task and to the route log (which real model answered which CLI model). */
+  private outcome(target: BridgeTarget, cliModel: string, info: BridgeOutcome): void {
+    target.onOutcome?.(info);
+    try { this.routeLog?.({ at: new Date().toISOString(), cliModel, ...info }); } catch { /* logging never breaks a request */ }
   }
 
   get url(): string {
@@ -564,7 +578,7 @@ export class ResponsesBridge {
             provider: route.provider, model: route.model, status: 0, stream,
             detail: redact(lastDetail, secrets).slice(0, 300),
           }));
-          target.onOutcome?.({ provider: route.provider, model: route.model, ok: false, status: 0 });
+          this.outcome(target, cliModel, { provider: route.provider, model: route.model, ok: false, status: 0 });
           continue;
         }
 
@@ -575,7 +589,7 @@ export class ResponsesBridge {
             provider: route.provider, model: route.model, status: upstreamRes.status, stream,
             detail: redact(lastDetail, secrets).slice(0, 300),
           }));
-          target.onOutcome?.({ provider: route.provider, model: route.model, ok: false, status: upstreamRes.status });
+          this.outcome(target, cliModel, { provider: route.provider, model: route.model, ok: false, status: upstreamRes.status });
           if (isContextOverflow(upstreamRes.status, lastDetail, route.provider, estimated)) overflow = true;
           continue;
         }
@@ -631,7 +645,7 @@ export class ResponsesBridge {
         if ('status' in found) {
           lastStatus = found.status; lastDetail = found.detail;
           console.warn('bridge_upstream_error', JSON.stringify({ provider, model: 'search', status: found.status, stream, detail: redact(found.detail, secrets).slice(0, 300) }));
-          target.onOutcome?.({ provider, model: 'search', ok: false, status: found.status });
+          this.outcome(target, cliModel, { provider, model: 'search', ok: false, status: found.status });
           continue;
         }
         hits = found.hits; answer = found.answer ?? ''; usedProvider = provider;
@@ -639,7 +653,7 @@ export class ResponsesBridge {
       } catch (err) {
         lastStatus = 503; lastDetail = err instanceof Error ? err.message : 'Network error';
         console.warn('bridge_upstream_error', JSON.stringify({ provider, model: 'search', status: 0, stream, detail: redact(lastDetail, secrets).slice(0, 300) }));
-        target.onOutcome?.({ provider, model: 'search', ok: false, status: 0 });
+        this.outcome(target, cliModel, { provider, model: 'search', ok: false, status: 0 });
       }
     }
     if (!hits) {
@@ -648,7 +662,7 @@ export class ResponsesBridge {
       res.end(JSON.stringify(mapped.body));
       return;
     }
-    target.onOutcome?.({ provider: usedProvider, model: 'search', ok: true, status: 200 });
+    this.outcome(target, cliModel, { provider: usedProvider, model: 'search', ok: true, status: 200 });
     const toolId = 'srvtoolu_' + randomBytes(12).toString('hex');
     const results = hits.map(h => ({ type: 'web_search_result', title: h.title, url: h.url, encrypted_content: '', page_age: h.date ?? null }));
     // The CLI keeps only title and url from result blocks, so snippets travel in the text block that follows.
@@ -740,7 +754,7 @@ export class ResponsesBridge {
     const usage = (json.usage ?? {}) as Record<string, unknown>;
     const u = anthropicUsage(usage);
     const costUsd = Number((usage.cost as { total_cost?: unknown } | undefined)?.total_cost);
-    target.onOutcome?.({ provider: route.provider, model: route.model, ok: true, status: 200, ...(Number.isFinite(costUsd) ? { costUsd } : {}) });
+    this.outcome(target, cliModel, { provider: route.provider, model: route.model, ok: true, status: 200, ...(Number.isFinite(costUsd) ? { costUsd } : {}) });
     const incomplete = (json.incomplete_details as { reason?: unknown } | undefined)?.reason === 'max_output_tokens';
     return {
       id: typeof json.id === 'string' ? json.id : 'msg_' + randomBytes(8).toString('hex'),
@@ -917,10 +931,10 @@ export class ResponsesBridge {
         const secrets = [target.openaiApiKey ?? '', target.perplexityApiKey ?? ''].filter(Boolean);
         const status = /rate|quota|429/i.test(failure.code) ? 429 : /credit|billing|insufficient/i.test(failure.code + failure.message) ? 402 : /overload/i.test(failure.code) ? 529 : 500;
         console.warn('bridge_upstream_error', JSON.stringify({ provider: route.provider, model: route.model, status, stream: true, midStream: true, detail: redact(failure.code + ': ' + failure.message, secrets).slice(0, 300) }));
-        target.onOutcome?.({ provider: route.provider, model: route.model, ok: false, status });
+        this.outcome(target, cliModel, { provider: route.provider, model: route.model, ok: false, status });
         send('error', anthropicErrorPayload(status, failure.message, secrets).body);
       } else {
-        target.onOutcome?.({ provider: route.provider, model: route.model, ok: true, status: 200, ...(costUsd !== undefined ? { costUsd } : {}) });
+        this.outcome(target, cliModel, { provider: route.provider, model: route.model, ok: true, status: 200, ...(costUsd !== undefined ? { costUsd } : {}) });
         send('message_delta', {
           type: 'message_delta',
           delta: { stop_reason: stopReason, stop_sequence: null },
@@ -931,4 +945,21 @@ export class ResponsesBridge {
       res.end();
     }
   }
+}
+
+/** Route log size cap: past this the file is rotated to `<file>.1` (one old copy kept), so the small /data disk never fills. */
+export const ROUTE_LOG_MAX_BYTES = 1_000_000;
+
+/** Appends one JSON line per upstream outcome to `file`; rotates past `maxBytes`. Failures are swallowed. */
+export function routeLogWriter(file: string, maxBytes = ROUTE_LOG_MAX_BYTES): (entry: BridgeRouteEntry) => void {
+  let size = -1;
+  return entry => {
+    try {
+      if (size < 0) { try { size = statSync(file).size; } catch { size = 0; } }
+      const line = JSON.stringify(entry) + '\n';
+      if (size + line.length > maxBytes) { try { renameSync(file, file + '.1'); } catch { /* nothing to rotate */ } size = 0; }
+      appendFileSync(file, line, { mode: 0o600 });
+      size += Buffer.byteLength(line);
+    } catch { /* logging never breaks a request */ }
+  };
 }

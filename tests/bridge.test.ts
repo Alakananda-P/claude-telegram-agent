@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig, configSecrets } from '../src/config.js';
-import { ResponsesBridge, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS, OPENAI_SEARCH_MODEL, parseOpenAiSearch, anthropicUsage, isContextOverflow, FAILOVER_MODEL, failoverWorthy } from '../src/bridge.js';
+import { ResponsesBridge, routeLogWriter, buildResponsesRequest, resolveRoutes, documentPart, MAX_OUTPUT_TOKENS, OPENAI_SEARCH_MODEL, parseOpenAiSearch, anthropicUsage, isContextOverflow, FAILOVER_MODEL, failoverWorthy } from '../src/bridge.js';
 import { BRAIN_MODELS, DEFAULT_BRAIN_MODEL, validSettings } from '../src/settings.js';
 import { StateStore } from '../src/state.js';
 import { Controller } from '../src/controller.js';
@@ -497,4 +497,28 @@ test('runner uses the OpenAI credential for a Perplexity model when the Perplexi
   const resilient = new ResilientRunner(cfg, store, c => { configs.push({ openai: c.openaiApiKey, perplexity: c.perplexityApiKey }); return runner; }, 0, pool);
   await resilient.run({ prompt: 'hi', cwd: dir, settings: { model: 'anthropic/claude-opus-5-5', effort: 'high', fast: false } }, () => {}, new AbortController());
   assert.deepEqual(configs, [{ openai: baseEnv.OPENAI_API_KEY, perplexity: undefined }]);
+});
+
+test('bridge route log records which upstream model answered a helper request, and rotates past its size cap', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tg-bridge-routes-'));
+  const file = path.join(dir, 'routes.jsonl');
+  const write = routeLogWriter(file, 400);
+  const bridge = new ResponsesBridge(async () => new Response(JSON.stringify({ id: 'r1', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }], usage: { input_tokens: 3, output_tokens: 1 } }), { status: 200, headers: { 'content-type': 'application/json' } }), write);
+  const baseUrl = await bridge.start();
+  t.after(() => bridge.stop());
+  const reg = bridge.register({ targetModel: 'anthropic/claude-opus-5-5', fast: false, effort: 'high', perplexityApiKey: 'pplx-abcdefghijklmnopqrstuvwxyz', helpers: new Map([['researcher', { model: 'google/gemini-4-hydrogen' }]]) });
+  t.after(() => reg.release());
+  const res = await fetch(`${baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': reg.key, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-helper-researcher', max_tokens: 2048, messages: [{ role: 'user', content: 'hi' }] }) });
+  assert.equal(res.status, 200);
+  await res.text();
+  const lines = (await readFile(file, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].cliModel, 'claude-helper-researcher');
+  assert.equal(lines[0].model, 'google/gemini-4-hydrogen');
+  assert.equal(lines[0].provider, 'perplexity');
+  assert.equal(lines[0].ok, true);
+  assert.equal(JSON.stringify(lines).includes('pplx-'), false);
+  for (let i = 0; i < 5; i++) write({ at: 'x', cliModel: 'c', provider: 'openai', model: 'm', ok: true, status: 200 });
+  assert.ok((await stat(file)).size <= 400);
+  assert.ok((await stat(file + '.1')).size > 0);
 });
