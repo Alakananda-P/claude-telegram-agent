@@ -260,10 +260,13 @@ interrupting running tasks unexpectedly; deploy manually while idle.
 
 ### Updating from Telegram: /update and /de_update
 
-Set these in Render (optional; without them both commands answer "not configured"):
-`RENDER_API_KEY`, `RENDER_SERVICE_ID` (srv-...), `GITHUB_TOKEN` (fine-grained, only the
-bot repo and the backup repo, Contents read/write), `BACKUP_REPOSITORY` (owner/name of a
-private repo) and `GITHUB_REPOSITORY` (owner/name; `GITHUB_REPOSITORY_URL` also works).
+Both commands work with the bot-upgrade keys alone (`BOT_UPGRADE_RENDER_API_KEY`,
+`BOT_UPGRADE_RENDER_SERVICE_ID`, `BOT_UPGRADE_GITHUB_TOKEN`); the source repo defaults to
+`Alakananda-P/claude-telegram-agent`. Dedicated keys win when set: `RENDER_API_KEY`,
+`RENDER_SERVICE_ID` (srv-...), `GITHUB_TOKEN` and `GITHUB_REPOSITORY` (owner/name;
+`GITHUB_REPOSITORY_URL` also works). `BACKUP_REPOSITORY` (owner/name of a private repo) is
+optional: with it the live code is also copied there before each update; without it
+`/de_update` uses Render's own rollback to the previous deploy.
 
 - `/update` shows the live commit, the newest `main` commit and the commit titles. After
   you tap Confirm, the bot copies the live code to the backup repo (one commit, replaced

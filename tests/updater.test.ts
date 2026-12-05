@@ -37,7 +37,13 @@ function fake(broken: string[] = []) {
 
 test('update settings come from the environment and are "not configured" when any part is missing', () => {
   assert.deepEqual(updateConfig(env), { renderKey: 'rnd_test_only', serviceId: 'srv-abc123', githubToken: 'github_pat_test_only', sourceRepo: 'owner/bot', backupRepo: 'owner/bot-previous' });
-  for (const key of Object.keys(env)) assert.equal(updateConfig({ ...env, [key]: '' }), undefined, key);
+  for (const key of ['RENDER_API_KEY', 'RENDER_SERVICE_ID', 'GITHUB_TOKEN']) assert.equal(updateConfig({ ...env, [key]: '' }), undefined, key);
+  // Owner 2026-12-05: the bot-upgrade keys alone are enough; the backup repo is optional and the source defaults to the bot repo.
+  assert.deepEqual(updateConfig({ BOT_UPGRADE_RENDER_API_KEY: 'rnd_up', BOT_UPGRADE_RENDER_SERVICE_ID: 'srv-up1', BOT_UPGRADE_GITHUB_TOKEN: 'gh_up' }),
+    { renderKey: 'rnd_up', serviceId: 'srv-up1', githubToken: 'gh_up', sourceRepo: 'Alakananda-P/claude-telegram-agent', backupRepo: '' });
+  assert.equal(updateConfig({ ...env, RENDER_API_KEY: '', BOT_UPGRADE_RENDER_API_KEY: 'rnd_up' })!.renderKey, 'rnd_up');
+  assert.equal(updateConfig({ ...env, BOT_UPGRADE_RENDER_API_KEY: 'rnd_up' })!.renderKey, 'rnd_test_only', 'dedicated keys win');
+  assert.equal(updateConfig({ ...env, BACKUP_REPOSITORY: '' })!.backupRepo, '');
   assert.equal(updateConfig({ ...env, BACKUP_REPOSITORY: 'owner/bot' }), undefined, 'the backup must be a different repo');
   assert.equal(updateConfig({ ...env, RENDER_SERVICE_ID: 'srv-x; rm' }), undefined);
 });
@@ -66,6 +72,8 @@ test('the backup copies the live tree as one commit and fails when the copy does
   const mismatch = fake(['tree-mismatch']);
   await assert.rejects(new UpdateClient(updateConfig(env)!, mismatch.http).backup(live), /does not match/);
   assert.equal(mismatch.backup.ref, undefined, 'main is never moved to a bad copy');
+  const none = fake(); assert.equal(await new UpdateClient({ ...updateConfig(env)!, backupRepo: '' }, none.http).backup(live), '');
+  assert.equal(none.calls.length, 0, 'no backup repo: nothing is copied');
   const down = fake(['POST /repos/owner/bot-previous/git/blobs']);
   await assert.rejects(new UpdateClient(updateConfig(env)!, down.http).backup(live), error => /GitHub returned HTTP 500/.test(String(error)) && !String(error).includes('test_only'));
 });

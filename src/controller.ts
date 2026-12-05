@@ -1087,7 +1087,7 @@ export class Controller {
    * live code, save what was live, start the Render deploy and report a failure. Bot code only. */
   private async updateCommand(command: string, argument: string): Promise<void> {
     const updates = this.updates;
-    if (!updates) return this.say('Updates are not configured. Add RENDER_API_KEY, RENDER_SERVICE_ID, GITHUB_TOKEN and BACKUP_REPOSITORY in Render, then try /update again.');
+    if (!updates) return this.say('Updates are not configured. Add BOT_UPGRADE_RENDER_API_KEY, BOT_UPGRADE_RENDER_SERVICE_ID and BOT_UPGRADE_GITHUB_TOKEN (or RENDER_API_KEY, RENDER_SERVICE_ID and GITHUB_TOKEN) in Render, then try /update again.');
     const failed = (error: unknown) => this.say(error instanceof UpdateError ? error.message : 'The update check failed.');
     if (this.deploying) return this.say('An update is already being checked or started. Wait for its report here.');
     if (command === 'update') {
@@ -1102,7 +1102,7 @@ export class Controller {
         if (status !== 'ahead') return this.say(`Main (${target.slice(0, 7)}) is ${status === 'behind' ? 'older than' : 'diverged from'} the live version (${live.commit.slice(0, 7)}), so there is nothing newer to deploy. Nothing changed.`);
         const token = randomUUID().replaceAll('-', '').slice(0, 8);
         this.pendingUpdate = { token, live, target, expires: Date.now() + 10 * 60_000 };
-        return this.panel(`Update available\nLive: ${live.commit.slice(0, 7) || 'unknown'}\nNew: ${target.slice(0, 7)}\n\n${titles.length ? 'Changes:\n' + titles.map(t => '• ' + t).join('\n') : 'No change list.'}\n\nConfirm backs up the live version, then deploys the new one. If the build fails, the old version keeps running.`,
+        return this.panel(`Update available\nLive: ${live.commit.slice(0, 7) || 'unknown'}\nNew: ${target.slice(0, 7)}\n\n${titles.length ? 'Changes:\n' + titles.map(t => '• ' + t).join('\n') : 'No change list.'}\n\nConfirm backs up the live version (a GitHub copy when BACKUP_REPOSITORY is set; /de_update can always roll back on Render), then deploys the new one. If the build fails, the old version keeps running.`,
           [[button('Confirm update', 'updateok ' + token), button('Cancel', 'updateno ' + token)]], 'update');
       } catch (error) { return failed(error); }
     }
@@ -1149,7 +1149,7 @@ export class Controller {
   private async rollbackCommand(command: string, argument: string): Promise<void> {
     // A deploy from a bot-upgrade button is recorded too; without /update keys its BOT_UPGRADE_* keys roll it back.
     const updates = this.updates ?? (this.store.data.update ? this.upgradeUpdates() : undefined); const record = this.store.data.update;
-    if (!updates) return this.say('Updates are not configured. Add RENDER_API_KEY, RENDER_SERVICE_ID, GITHUB_TOKEN and BACKUP_REPOSITORY in Render. Without them, roll back in the Render dashboard: Events > previous deploy > Rollback.');
+    if (!updates) return this.say('Updates are not configured. Add BOT_UPGRADE_RENDER_API_KEY, BOT_UPGRADE_RENDER_SERVICE_ID and BOT_UPGRADE_GITHUB_TOKEN in Render. Without them, roll back in the Render dashboard: Events > previous deploy > Rollback.');
     if (!record) return this.say('Nothing to roll back: no /update has been made from this bot yet.');
     if (this.deploying) return this.say('An update is being checked or started right now. Wait for its report here, then use /de_update if needed.');
     if (command === 'de_update') {

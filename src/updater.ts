@@ -17,11 +17,20 @@ const repoName = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 export const FINAL_DEPLOY_STATUSES = ['live', 'deactivated', 'build_failed', 'update_failed', 'canceled', 'pre_deploy_failed'];
 
 /** Reads the update settings from the environment. Undefined means /update answers "not configured". */
+/** The bot's own repository: the default /update source when only the bot-upgrade keys are set. */
+export const DEFAULT_SOURCE_REPOSITORY = 'Alakananda-P/claude-telegram-agent';
+
+/** Owner 2026-12-05: /update also works with only the BOT_UPGRADE_* keys (same Render service and GitHub token as the
+ * Deploy-upgrade button). The dedicated RENDER_API_KEY / RENDER_SERVICE_ID / GITHUB_TOKEN still win when set.
+ * BACKUP_REPOSITORY is optional: without it the GitHub copy step is skipped and Render's own rollback
+ * (/de_update) restores the previous deploy. */
 export function updateConfig(env: NodeJS.ProcessEnv): UpdateConfig | undefined {
-  const renderKey = env.RENDER_API_KEY?.trim(), serviceId = env.RENDER_SERVICE_ID?.trim(), githubToken = env.GITHUB_TOKEN?.trim();
-  const sourceRepo = env.GITHUB_REPOSITORY?.trim() || /github\.com[/:]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/.exec(env.GITHUB_REPOSITORY_URL?.trim() ?? '')?.[1];
-  const backupRepo = env.BACKUP_REPOSITORY?.trim();
-  if (!renderKey || !serviceId || !/^srv-[a-z0-9]{1,64}$/.test(serviceId) || !githubToken || !sourceRepo || !repoName.test(sourceRepo) || !backupRepo || !repoName.test(backupRepo) || backupRepo === sourceRepo) return;
+  const renderKey = env.RENDER_API_KEY?.trim() || env.BOT_UPGRADE_RENDER_API_KEY?.trim();
+  const serviceId = env.RENDER_SERVICE_ID?.trim() || env.BOT_UPGRADE_RENDER_SERVICE_ID?.trim();
+  const githubToken = env.GITHUB_TOKEN?.trim() || env.BOT_UPGRADE_GITHUB_TOKEN?.trim();
+  const sourceRepo = env.GITHUB_REPOSITORY?.trim() || /github\.com[/:]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/.exec(env.GITHUB_REPOSITORY_URL?.trim() ?? '')?.[1] || DEFAULT_SOURCE_REPOSITORY;
+  const backupRepo = env.BACKUP_REPOSITORY?.trim() || '';
+  if (!renderKey || !serviceId || !/^srv-[a-z0-9]{1,64}$/.test(serviceId) || !githubToken || !repoName.test(sourceRepo) || (backupRepo && (!repoName.test(backupRepo) || backupRepo === sourceRepo))) return;
   return { renderKey, serviceId, githubToken, sourceRepo, backupRepo };
 }
 
@@ -102,8 +111,10 @@ export class UpdateClient {
 
   /** Replaces the backup repo's main with ONE commit holding the source tree at `commit`.
    * The copied tree must hash to the source tree, otherwise the copy is reported as failed. */
+  /** Without BACKUP_REPOSITORY there is no GitHub copy: returns '' and the deploy relies on Render's rollback. */
   async backup(commit: string): Promise<string> {
     const { sourceRepo: src, backupRepo: bak } = this.config;
+    if (!bak) return '';
     const tree = ((await this.gh(`/repos/${src}/git/commits/${commit}`)).data as { tree?: { sha?: string } })?.tree?.sha;
     if (!tree) throw new UpdateError('GitHub returned no tree for the live commit.');
     const listing = (await this.gh(`/repos/${src}/git/trees/${tree}?recursive=1`)).data as { truncated?: boolean; tree?: { path: string; mode: string; type: string; sha: string }[] };
