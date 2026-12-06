@@ -662,3 +662,13 @@ test('held text survives an early stop as interim (saved, not sent); a subagent 
   assert.deepEqual(events.filter(e => e.type === 'interim').map(e => (e as { text: string }).text), ['Half-done guess.']);
   assert.equal(events.filter(e => e.type === 'commentary').length, 0);
 });
+
+test('live case: a text-only message whose own stop_reason is tool_use is interim even when its tool_use arrives under another id', async () => {
+  const events: AgentEvent[] = [];
+  const text = { type: 'assistant', uuid: 'u1', session_id: 'session-1', parent_tool_use_id: null, message: { id: 'A', model: config.model, stop_reason: 'tool_use', content: [{ type: 'text', text: 'Dev ko "konsi" abhi nahi gaya, tool nahi chala.' }] } };
+  const tool = { type: 'assistant', uuid: 'u2', session_id: 'session-1', parent_tool_use_id: null, message: { id: 'B', model: config.model, stop_reason: 'tool_use', content: [{ type: 'tool_use', name: 'mcp__workspace__wa_send_text', id: 't1', input: {} }] } };
+  const final = { type: 'assistant', uuid: 'u3', session_id: 'session-1', parent_tool_use_id: null, message: { id: 'C', model: config.model, stop_reason: 'end_turn', content: [{ type: 'text', text: 'Panel ban gaya hai.' }] } };
+  await new ClaudeRunner(config, factory([init, text, tool, final, { ...result, result: 'Panel ban gaya hai.' }])).run({ prompt: 'x', cwd: '/work' }, e => { events.push(e); }, new AbortController());
+  assert.deepEqual(events.filter(e => e.type === 'commentary').map(e => (e as { text: string }).text), ['Panel ban gaya hai.']);
+  assert.deepEqual(events.filter(e => e.type === 'interim').map(e => (e as { text: string }).text), ['Dev ko "konsi" abhi nahi gaya, tool nahi chala.']);
+});

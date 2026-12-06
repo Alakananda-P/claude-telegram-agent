@@ -470,7 +470,9 @@ export class ClaudeRunner implements Runner {
           const messageId = event.message.id;
           // A new API message means every earlier one is complete: send (or keep as interim) its held text.
           for (const earlier of [...heldText.keys()]) if (earlier !== messageId) await releaseText(earlier);
-          if (event.message.content.some(b => b.type === 'tool_use')) toolMessages.add(messageId);
+          // stop_reason tool_use on the message itself is the surest sign a tool call follows this text, even when
+          // the tool_use block arrives later, under another id, or never reaches this stream.
+          if (event.message.content.some(b => b.type === 'tool_use') || event.message.stop_reason === 'tool_use') toolMessages.add(messageId);
           for (const block of event.message.content) {
             if (block.type === 'tool_use') await emit({ type: 'effect', tool: block.name });
             else if (block.type === 'text' && substantive(block.text)) await emit({ type: 'effect' });
