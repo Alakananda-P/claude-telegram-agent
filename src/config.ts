@@ -26,6 +26,8 @@ export interface Config {
   elevenLabsKeys?: string[];
   /** GOOGLE_TOOLS=false hides the Gmail/Drive/Calendar tools (default on; they stay inert until the owner sets them up). */
   googleTools?: boolean;
+  /** WHATSAPP_TOOLS=false hides the WhatsApp Bridge tools (default on; inert until the owner links WhatsApp). */
+  whatsappTools?: boolean;
 }
 
 export function configSecrets(c: Config): string[] {
@@ -66,6 +68,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!['true', 'false'].includes(env.CLAUDE_FAST_MODE ?? 'true')) throw new Error('CLAUDE_FAST_MODE must be true or false.');
   if (!['true', 'false'].includes(env.LIVE_STEER ?? 'true')) throw new Error('LIVE_STEER must be true or false.');
   if (!['true', 'false'].includes(env.GOOGLE_TOOLS ?? 'true')) throw new Error('GOOGLE_TOOLS must be true or false.');
+  if (!['true', 'false'].includes(env.WHATSAPP_TOOLS ?? 'true')) throw new Error('WHATSAPP_TOOLS must be true or false.');
   const families = (env.ALLOWED_MODEL_FAMILIES ?? 'fable,opus,sonnet').split(',').map(f => f.trim());
   if (!families.length || families.length > 8 || families.some(f => !/^[a-z]{1,32}$/.test(f))) throw new Error('ALLOWED_MODEL_FAMILIES must be a comma-separated list of model families, e.g. fable,opus,sonnet.');
   const modelFamilies = [...new Set(families)];
@@ -126,6 +129,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     // B4: idle budget per task; clamped so setTimeout cannot overflow.
     timeoutMs: Math.min(positive('JOB_TIMEOUT_MINUTES', 20), 240) * 60_000,
     googleTools: (env.GOOGLE_TOOLS ?? 'true') === 'true',
+    whatsappTools: (env.WHATSAPP_TOOLS ?? 'true') === 'true',
     dataDir: path.resolve(env.DATA_DIR ?? './data'),
   };
 }

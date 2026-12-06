@@ -93,7 +93,7 @@ function checkGameMarkup(markup: unknown): void {
 }
 
 /** Panels whose buttons approve or cancel a staged action. /new, /fresh and /session keep them on screen until the owner decides. */
-export const APPROVAL_PANEL_SCOPES = ['google-', 'profile-', 'upgrade-', 'plan-', 'renv-'];
+export const APPROVAL_PANEL_SCOPES = ['google-', 'profile-', 'upgrade-', 'plan-', 'renv-', 'wa-'];
 export function approvalPanelScope(scope: string): boolean { return APPROVAL_PANEL_SCOPES.some(prefix => scope.startsWith(prefix)); }
 /** telegram_call uploads at most this many bytes per call (the files are held in memory until Telegram answers). */
 export const OWNER_CALL_FILE_LIMIT = 50_000_000;

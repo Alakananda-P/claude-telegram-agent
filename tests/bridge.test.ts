@@ -457,7 +457,7 @@ test('Perplexity-only models fail over to GPT 6.2 Sol on OpenAI when Perplexity 
   });
   const warns: unknown[][] = []; const ow = console.warn; console.warn = (...a: unknown[]) => { warns.push(a); }; t.after(() => { console.warn = ow; });
   const baseUrl = await bridge.start(); t.after(() => bridge.stop());
-  const failovers: { from: string; to: string; status: number }[] = [];
+  const failovers: { from: string; to: string; status: number; helper?: string; unreachable?: boolean }[] = [];
   const post = async (tg: typeof target) => {
     const reg = bridge.register({ ...tg, onFailover: f => failovers.push(f) });
     try {
@@ -483,6 +483,12 @@ test('Perplexity-only models fail over to GPT 6.2 Sol on OpenAI when Perplexity 
   assert.equal(noPplx.status, 200);
   assert.deepEqual(seen, ['openai:gpt-6.2-sol']);
   assert.equal((failovers as { status: number }[])[0].status, 0);
+  // A helper request names the helper; a network failure says Perplexity could not be reached.
+  seen.length = 0; pplxStatus = 500;
+  const helperFailovers: { from: string; to: string; status: number; helper?: string; unreachable?: boolean }[] = [];
+  const reg = bridge.register({ ...target, onFailover: f => helperFailovers.push(f) });
+  try { await fetch(`${baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-api-key': reg.key, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-helper-code-reviewer', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] }) }).then(r => r.json()); } finally { reg.release(); }
+  assert.deepEqual(helperFailovers, [{ from: 'google/gemini-4-hydrogen', to: 'gpt-6.2-sol', status: 500, helper: 'code-reviewer' }]);
 });
 
 test('runner uses the OpenAI credential for a Perplexity model when the Perplexity key is out of credit', async () => {

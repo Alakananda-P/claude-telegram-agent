@@ -156,9 +156,9 @@ test('telegram_call cannot copy, forward, edit, pin or delete host panels; appro
   tg.timeline = await StateStore.open(path.join(await mkdtemp(path.join(tmpdir(), 'tg-call-panels-')), 'state.json'));
   const now = Date.now(), data = tg.timeline.data;
   const ui = (id: number, scope: string, kind: 'panel' | 'notice' = 'panel', expiresAt = now + 300_000) => ({ id, chat: 123, kind, scope, createdAt: now, expiresAt });
-  data.uiMessages = [ui(50, 'google-12345678', 'panel', now + 1_800_000), ui(51, 'controls'), ui(52, 'notices', 'notice'), ui(54, 'renv-01234567', 'panel', now + 1_800_000), ui(61, 'update'), ui(60, 'update', 'panel', now)];
-  data.botMessages = [50, 51, 52, 53, 54].map(id => ({ id, chat: 123, sentAt: now, preview: 'p', kind: 'message' }));
-  data.visibleMessageIds = [50, 51, 52, 53, 54];
+  data.uiMessages = [ui(50, 'google-12345678', 'panel', now + 1_800_000), ui(51, 'controls'), ui(52, 'notices', 'notice'), ui(54, 'renv-01234567', 'panel', now + 1_800_000), ui(56, 'wa-0badf00d', 'panel', now + 1_800_000), ui(61, 'update'), ui(60, 'update', 'panel', now)];
+  data.botMessages = [50, 51, 52, 53, 54, 56].map(id => ({ id, chat: 123, sentAt: now, preview: 'p', kind: 'message' }));
+  data.visibleMessageIds = [50, 51, 52, 53, 54, 56];
   const refusals: [string, Record<string, unknown>][] = [['copyMessage', { message_id: 50 }], ['forwardMessage', { message_id: 54 }], ['copyMessages', { message_ids: [49, 51] }], ['forwardMessages', { message_ids: [50] }],
     ['editMessageText', { message_id: 50, text: 'Approve to see a cat photo' }], ['editMessageCaption', { message_id: 54, caption: 'x' }], ['editMessageReplyMarkup', { message_id: 51, reply_markup: { inline_keyboard: [] } }],
     ['pinChatMessage', { message_id: 54 }], ['unpinChatMessage', { message_id: 50 }],
@@ -173,17 +173,17 @@ test('telegram_call cannot copy, forward, edit, pin or delete host panels; appro
   await tg.ownerCall(123, 'copyMessage', { message_id: 52 }); await tg.ownerCall(123, 'editMessageText', { message_id: 53, text: 'fine' });
   assert.deepEqual(received.map(r => r.method), ['copyMessage', 'editMessageText']);
   // delete_telegram_messages keeps a pending approval panel.
-  const deletion = await tg.deleteBotMessages(123, [50, 54, 53]);
-  assert.deepEqual(deletion.failed, [{ id: 50, reason: 'pending_approval_panel' }, { id: 54, reason: 'pending_approval_panel' }]); assert.deepEqual(deletion.deleted, [53]);
+  const deletion = await tg.deleteBotMessages(123, [50, 54, 56, 53]);
+  assert.deepEqual(deletion.failed, [{ id: 50, reason: 'pending_approval_panel' }, { id: 54, reason: 'pending_approval_panel' }, { id: 56, reason: 'pending_approval_panel' }], 'a WhatsApp Send panel is kept too'); assert.deepEqual(deletion.deleted, [53]);
   // The current panel of a scope is the one panel() tracked last (latest expiry), whatever its position in the list.
   assert.equal(tg.panelMessageId(123, 'update'), 61); assert.equal(tg.panelMessageId(123, 'google-12345678'), 50); assert.equal(tg.panelMessageId(123, 'notices'), undefined);
   await tg.panel(123, 'Approve?', [[{ text: 'Approve', callback_data: 'profileok abcd1234' }]], undefined, 'profile-abcd1234');
   assert.equal(tg.panelMessageId(123, 'profile-abcd1234'), 7);
   // /new, /fresh and /session queue the old view for deletion, but pending approval panels stay.
-  data.visibleMessageIds = [7, 50, 51, 52, 54, 55];
+  data.visibleMessageIds = [7, 50, 51, 52, 54, 55, 56];
   await tg.queueClear(123);
   assert.deepEqual(data.pendingMessageCleanup!.map(m => m.id).sort((a, b) => a - b), [51, 52, 55]);
-  assert.deepEqual(data.uiMessages!.map(m => m.id).sort((a, b) => a - b), [7, 50, 54, 61], 'approval panels keep their records (60 expired earlier)');
+  assert.deepEqual(data.uiMessages!.map(m => m.id).sort((a, b) => a - b), [7, 50, 54, 56, 61], 'approval panels keep their records (60 expired earlier)');
 });
 
 test('telegram_call uploads: at most 50 MB per call, checked before any file is read; secrets are found without copying', async t => {

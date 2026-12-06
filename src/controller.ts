@@ -45,6 +45,7 @@ import { GoogleSuite } from './google-more.js';
 import type { GoogleToolContext } from './google-tools.js';
 import { richMessageText } from './formatting.js';
 import { reviewDependencies, DependencyReviewError, DEPENDENCY_FILES } from './upgrade-deps.js';
+import { WhatsAppBridge, WA_CALLBACK, type WaSocketFactory } from './whatsapp.js';
 const GIT_BIN = systemBinary('git');
 /** The only push destination for a bot upgrade (anchored: no prefix host can hide in front). */
 const UPGRADE_REMOTE = /^(?:https:\/\/github\.com\/|git@github\.com:)Alakananda-P\/claude-telegram-agent(?:\.git)?$/i;
@@ -536,6 +537,23 @@ export class Controller {
       sendFile: (name, bytes) => this.messenger.sendFile(this.config.owner, name, bytes),
     }, configSecrets(this.config));
   }
+  private whatsappBridge?: WhatsAppBridge;
+  /** Tests replace the Baileys socket factory. */
+  whatsappFactory?: WaSocketFactory;
+  /** WhatsApp Bridge (WHATSAPP_TOOLS, default on). Sends/logout run only from the owner's tap on the tracked host panel. */
+  whatsapp(): WhatsAppBridge | undefined {
+    if (this.config.whatsappTools === false) return undefined;
+    return this.whatsappBridge ??= new WhatsAppBridge(this.config.dataDir, {
+      panel: async (text, buttons, scope, ttlMs) => {
+        if (!this.messenger.panel) throw new Error('Approval panels are unavailable.');
+        await this.messenger.panel(this.config.owner, text, buttons, undefined, scope, ttlMs);
+        return this.messenger.panelMessageId?.(this.config.owner, scope) ?? this.store.data.uiMessages?.findLast(m => m.chat === this.config.owner && m.kind === 'panel' && m.scope === scope)?.id;
+      },
+      dismiss: scope => this.dismiss(scope),
+      say: text => this.say(text, true),
+      photo: async (name, bytes, caption) => { if (this.messenger.sendPhoto) await this.messenger.sendPhoto(this.config.owner, name, bytes, caption); else { await this.say(caption, true); await this.messenger.sendFile(this.config.owner, name, bytes); } },
+    }, this.whatsappFactory, configSecrets(this.config));
+  }
   googleContext(root: string): GoogleToolContext | undefined { const service = this.googleService(); return service ? { service, root } : undefined; }
   async pollAnswer(answer: PollAnswer): Promise<void> {
     if (!this.messenger.gameCall) return;
@@ -569,6 +587,12 @@ export class Controller {
     if (approval !== undefined && (callback.message.message_id === undefined || this.messenger.panelMessageId?.(this.config.owner, approval) !== callback.message.message_id)) {
       console.warn('Approval button ignored: it did not come from the current approval panel.');
       await this.say('That button is not on the current approval message, so nothing was done. Use the newest approval message.').catch(() => {});
+      return;
+    }
+    // WhatsApp approvals (waok/wano <8-hex>): only from the tracked host panel; the send runs off the polling loop.
+    if (WA_CALLBACK.test(data)) {
+      const wa = this.whatsapp();
+      if (wa) { const job: Promise<void> = wa.decide(data, callback.message.message_id).catch(() => this.say('That WhatsApp action could not be completed. Ask Myra to check wa_status.')).catch(() => {}).finally(() => this.postAnswer.delete(job)); this.postAnswer.add(job); }
       return;
     }
     // R2-3: Render env approvals: only a tap on the tracked host panel; runs off the polling loop (Render calls can be slow).
@@ -608,6 +632,7 @@ export class Controller {
     if ((m = /^google(?:ok|no) ([a-f0-9]{8})$/.exec(data))) return 'google-' + m[1];
     if ((m = /^upgrade(?:confirm|cancel) (\S+)$/.exec(data))) return 'upgrade-' + m[1];
     if ((m = /^profile(?:ok|no) (\S+)$/.exec(data))) return 'profile-' + m[1];
+    if ((m = WA_CALLBACK.exec(data))) return 'wa-' + m[2];
     // Render env panels (render-env.ts): renvapply/renvdeploy/renvno <16-hex token>, panel scope renv-<first 8>.
     if ((m = /^renv(?:apply|deploy|ok|no) ([a-f0-9]{8})(?:[a-f0-9]{8})?$/.exec(data))) return 'renv-' + m[1];
     if (/^plan(?:ok|no) /.test(data)) return 'plan-approval';
@@ -699,6 +724,8 @@ export class Controller {
   start(): void {
     if (this.timer) return;
     if (this.messenger.gameCall) this.gameHost().restore();
+    // A saved WhatsApp login reconnects in the background; failures only show in wa_status.
+    void this.whatsapp()?.resume().catch(() => {});
     // M6: only a failed state save pauses new tasks; any other tick error is logged and retried in 5 s.
     const tick = () => void this.tick().catch(error => {
       if (error instanceof StateSaveError) { this.persistenceFailed = true; console.error('Automation storage failed; queue stopped.'); }
@@ -717,6 +744,7 @@ export class Controller {
     this.running?.abort.abort();
     await this.idle();
     await this.background.stop();
+    await this.whatsappBridge?.stop();
   }
 
   private async say(text: string, persistent = false, scope?: string): Promise<void> {
@@ -1529,7 +1557,7 @@ export class Controller {
         attachedFiles: task.attachedFiles,
         settings: selected, memoryEnabled: this.store.data.memoryEnabled !== false, sessions: this.sessions.scoped(task.chatKey, project), projects: projectTools, steering: active.input,
         planApproval: task.interactive ? (plan, signal) => this.askPlan(active, plan, signal) : undefined, planMode: task.planMode,
-        workspace: { root: cwd, project, renderEnv: { list: () => this.renderEnv().list(), request: (changes, reason) => this.renderEnv().request(changes, reason) }, google: this.googleContext(cwd), upgrades: { publish: (directory, summary) => this.publishBotUpgrade(cwd, directory, summary) }, profile: this.messenger.botProfile ? { get: () => this.messenger.botProfile!(), request: change => this.requestProfileChange(cwd, change) } : undefined, background: {
+        workspace: { root: cwd, project, renderEnv: { list: () => this.renderEnv().list(), request: (changes, reason) => this.renderEnv().request(changes, reason) }, google: this.googleContext(cwd), ...(this.whatsapp() ? { whatsapp: () => this.whatsapp()! } : {}), upgrades: { publish: (directory, summary) => this.publishBotUpgrade(cwd, directory, summary) }, profile: this.messenger.botProfile ? { get: () => this.messenger.botProfile!(), request: change => this.requestProfileChange(cwd, change) } : undefined, background: {
           start: async input => { const job = await this.background.start({ ...input, root: cwd, project, chatKey: this.resolveChat(task.chatKey) }); if (!this.jobStatus.has(job.id)) this.jobStatus.set(job.id, new LiveStatus(this.messenger, this.config.owner, `Background job “${job.name}”`, this.statusIntervalMs, Date.now, () => this.background.activity(job.id))); this.syncBackgroundTyping(); return job; },
           list: (offset, limit) => this.background.list(offset, limit), read: (id, offset, limit) => this.background.read(id, offset, limit), cancel: id => this.background.cancel(id)
         }, telegram: this.messenger.listBotMessages && this.messenger.deleteBotMessages ? {

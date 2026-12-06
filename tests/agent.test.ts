@@ -2,7 +2,7 @@ import { HELPER_TOOL_NAMES } from '../src/helpers.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { SDKMessage, Options } from '@anthropic-ai/claude-agent-sdk';
-import { agentEnvironment, ClaudeRunner, type AgentEvent, type QueryFactory } from '../src/agent.js';
+import { agentEnvironment, ClaudeRunner, failoverNotice, type AgentEvent, type QueryFactory } from '../src/agent.js';
 import { loadConfig } from '../src/config.js';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -597,4 +597,12 @@ test('fix 4: each helper copy keeps its own grant; a second live copy of the sam
   for (const tool of ['Agent', 'AskUserQuestion']) assert.equal(decision(await inside('g1', 'general-purpose', tool)), 'deny', 'built-in sub-agents get the helper limits');
   await inside('g1', 'general-purpose', 'Read'); await inside('g1', 'general-purpose', 'Read'); await inside('g1', 'general-purpose', 'Read');
   assert.equal(decision(await inside('g1', 'general-purpose', 'Read')), 'deny', 'and the turn budget');
+});
+
+test('failover notice says whose model failed over, why, and that it is per request', () => {
+  const helper = failoverNotice({ from: 'anthropic/claude-sonnet-5-5', to: 'gpt-6.2-sol', status: 503, helper: 'code-reviewer', unreachable: true });
+  assert.match(helper, /^Perplexity could not be reached, so one request from the code-reviewer helper \(its own model Claude Sonnet 5\.5; your chat model is unchanged\) was answered by .+ through OpenAI instead\. Every new request tries Perplexity first again/);
+  const chat = failoverNotice({ from: 'anthropic/claude-opus-5-5', to: 'gpt-6.2-sol', status: 500 });
+  assert.match(chat, /^Perplexity returned HTTP 500, so one request from your chat model Claude Opus 5\.5 was answered by/);
+  assert.match(failoverNotice({ from: 'anthropic/claude-opus-5-5', to: 'gpt-6.2-sol', status: 0 }), /^No Perplexity key is available.*Add a Perplexity key/);
 });

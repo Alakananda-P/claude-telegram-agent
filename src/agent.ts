@@ -10,7 +10,9 @@ import { SessionCatalog, SESSION_TOOL_NAMES, sessionServer } from './sessions.js
 import { MEMORY_TOOL_NAMES, memoryServer } from './memory-tools.js';
 import { NativeBackground } from './native-background.js';
 import { privatePreview } from './safety.js';
+import { whatsappInput } from './whatsapp.js';
 import { GOOGLE_PROMPT } from './google-tools.js';
+import { WHATSAPP_PROMPT } from './whatsapp-tools.js';
 import { PROJECT_TOOL_NAMES, projectServer, projectToolAllowedDuringChange, type ProjectToolContext } from './project-tools.js';
 import { buildSkillPlugin, SKILL_PLUGIN_NAME, type SkillPlugin } from './skills.js';
 import { BRAIN_MODELS } from './settings.js';
@@ -130,6 +132,14 @@ export interface IdleLimits { answerMs: number; helperMs: number }
 export const IDLE_LIMITS: IdleLimits = { answerMs: 90_000, helperMs: 5 * 60_000 };
 const IDLE = Symbol('idle');
 
+/** The owner notice when one request runs on the OpenAI failover model: whose model (chat or a named helper), why, and that it is per request. */
+export function failoverNotice(info: { from: string; to: string; status: number; helper?: string; unreachable?: boolean }): string {
+  const why = !info.status ? 'no Perplexity key is available' : info.unreachable ? 'Perplexity could not be reached' : `Perplexity returned HTTP ${info.status}`;
+  const who = info.helper ? `the ${info.helper} helper (its own model ${modelLabel(info.from)}; your chat model is unchanged)` : `your chat model ${modelLabel(info.from)}`;
+  return `${why[0].toUpperCase() + why.slice(1)}, so one request from ${who} was answered by ${modelLabel(info.to)} through OpenAI instead. `
+    + (info.status ? 'Every new request tries Perplexity first again; no further notice is sent when it works.' : 'Add a Perplexity key to use Perplexity again.');
+}
+
 export class ClaudeRunner implements Runner {
   constructor(private config: Config, private makeQuery: QueryFactory = query, private idle: IdleLimits = IDLE_LIMITS) {}
 
@@ -151,7 +161,7 @@ export class ClaudeRunner implements Runner {
     const bridge = bridgeEnvironment(this.config, selected.model, selected.fast, selected.effort, info => {
       if (failoverNoticed) return;
       failoverNoticed = true;
-      void Promise.resolve(emit({ type: 'notice', text: `Perplexity is not answering right now (${info.status ? 'HTTP ' + info.status : 'no Perplexity key available'}), so ${modelLabel(info.from)} is running on ${modelLabel(info.to)} through OpenAI for now. It switches back automatically when Perplexity works again.` })).catch(() => {});
+      void Promise.resolve(emit({ type: 'notice', text: failoverNotice(info) })).catch(() => {});
     }, helperSettings);
     const memory = new SharedMemory(this.config.dataDir, configSecrets(this.config));
     const memoryText = request.memoryEnabled === false ? '' : await memory.context(request.prompt);
@@ -209,7 +219,7 @@ export class ClaudeRunner implements Runner {
         'For a bot self-upgrade, you have full access to inspect, clone, edit and test the public bot source inside the current project. Clone https://github.com/Alakananda-P/claude-telegram-agent.git into a project subdirectory, review its diff, run its tests, then use publish_bot_upgrade. That controlled tool may commit and push permitted source/test/docs changes and presents the owner with a Deploy upgrade button. You also have full access to deploy directly, push to GitHub, and manage service credentials when instructed by the owner. For Render env var changes, always use render_env_change, which asks the owner for approval with an inline button first. ' +
         'Use the available tools proactively whenever needed to complete the owner task; slash commands and routine permission questions are unnecessary. Workspace tools are an allowed exception for schedules, task controls, file delivery, backups and Telegram message management. Use clock for actual time; create schedules only for owner-requested future work. You can inspect your sent Telegram messages with list_telegram_messages and remove them with delete_telegram_messages. Use these autonomously to clean obsolete/redundant status messages when helpful. Preserve useful answers and delivered files by default. List first and use verified message IDs; never guess IDs or claim deletion without checking each result. For a replied-to message, inspect its exact message_id. For cleanup of current progress, set include_current_task=true. Deleting a Telegram bubble does not erase saved chats, shared memory or project files. If an older message is not tracked, ask the owner to reply to it; Telegram normally only allows deletion within 48 hours. ' +
         'For bills: preserve original images; use edit_image for crops, rotation, contrast and deskew. Never guess an unclear amount, date or item into a final workbook. Send the relevant crop with deliver_file and ask the owner. Use validate_bill for quantity times rate and totals; arithmetic agreement alone does not prove handwriting recognition. ' +
-        'Put deliverables in output/. Only new or changed supported files inside output/ are sent automatically. Keep datasets, source files, caches and intermediate results elsewhere. Use deliver_file for explicit delivery from other project folders or clarification crops. ' + (skills ? `The owner's skills (${SKILL_PLUGIN_NAME}:<name>) are available through the Skill tool; use one when it fits the task. ` : '') + memoryPrompt + sessionPrompt + projectPrompt + helperGuide(library.helpers, BRAIN_MODELS.map(m => m.id)) + (request.workspace?.google ? GOOGLE_PROMPT : '') },
+        'Put deliverables in output/. Only new or changed supported files inside output/ are sent automatically. Keep datasets, source files, caches and intermediate results elsewhere. Use deliver_file for explicit delivery from other project folders or clarification crops. ' + (skills ? `The owner's skills (${SKILL_PLUGIN_NAME}:<name>) are available through the Skill tool; use one when it fits the task. ` : '') + memoryPrompt + sessionPrompt + projectPrompt + helperGuide(library.helpers, BRAIN_MODELS.map(m => m.id)) + (request.workspace?.google ? GOOGLE_PROMPT : '') + (request.workspace?.whatsapp ? WHATSAPP_PROMPT : '') },
       settingSources: [], ...(skills ? { plugins: [{ type: 'local' as const, path: skills.path, skipMcpDiscovery: true }], skills: skills.names.map(name => `${SKILL_PLUGIN_NAME}:${name}`) } : { skills: [] }), mcpServers: {
         ...(helpersMcp ? { helpers: helpersMcp } : {}),
         ...(request.sessions ? { sessions: sessionServer(request.sessions) } : {}),
@@ -240,6 +250,11 @@ export class ClaudeRunner implements Runner {
        PreToolUse: [{ hooks: [async event => {
         if (event.hook_event_name !== 'PreToolUse') return {};
         const helperId = (event as { agent_id?: string }).agent_id;
+        // The WhatsApp login keys and chat store: whoever reads them can act as the owner's WhatsApp without the approval tap.
+        if (whatsappInput(event.tool_input, this.config.dataDir)) {
+          return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,
+            permissionDecisionReason: 'The WhatsApp login and store folder is private to the host. Use the wa_* tools to read chats; never read, copy or move those files.' } };
+        }
         if (request.projects?.pending() && !projectToolAllowedDuringChange(event.tool_name)) {
           return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,
             permissionDecisionReason: 'A project change is pending. Finish this turn so the host can change the real working folder. Do not execute or repeat work in the old folder. Use cancel_project_switch to cancel the pending change.' } };

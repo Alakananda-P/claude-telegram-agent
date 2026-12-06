@@ -16,7 +16,8 @@ export interface BridgeTarget {
   perplexityApiKey?: string;
   onOutcome?: (info: BridgeOutcome) => void;
   /** Called once per request when a Perplexity model is answered by the OpenAI failover model instead. */
-  onFailover?: (info: { from: string; to: string; status: number }) => void;
+  /** helper: the helper sub-agent whose request failed over (absent for the main chat). unreachable: no HTTP answer at all. */
+  onFailover?: (info: { from: string; to: string; status: number; helper?: string; unreachable?: boolean }) => void;
   /** Per-helper model/effort chosen by the parent for the current spawn (keyed by helper name). */
   helpers?: Map<string, { model?: string; effort?: string }>;
 }
@@ -578,6 +579,7 @@ export class ResponsesBridge {
 
     let lastStatus = 500;
     let lastDetail = 'Upstream request failed';
+    let unreachable = false;
     let overflow = false;
     const estimated = approxTokens(body.messages) + approxTokens(body.system) + approxTokens(body.tools);
 
@@ -587,7 +589,8 @@ export class ResponsesBridge {
         if (route.failover) {
           if (attempted && !failoverWorthy(lastStatus, lastDetail)) break;
           console.warn('bridge_failover', JSON.stringify({ from: target.targetModel, to: route.model, status: attempted ? lastStatus : 'no_perplexity_key' }));
-          try { target.onFailover?.({ from: target.targetModel, to: route.model, status: attempted ? lastStatus : 0 }); } catch { /* notice only */ }
+          const helper = cliModel.startsWith(HELPER_MODEL_PREFIX) ? cliModel.slice(HELPER_MODEL_PREFIX.length) : undefined;
+          try { target.onFailover?.({ from: target.targetModel, to: route.model, status: attempted ? lastStatus : 0, ...(helper ? { helper } : {}), ...(attempted && unreachable ? { unreachable: true } : {}) }); } catch { /* notice only */ }
         }
         attempted = true;
         const upstreamBody = buildResponsesRequest(body, route, target, stream);
@@ -609,7 +612,7 @@ export class ResponsesBridge {
           });
         } catch (err) {
           clearTimeout(deadline);
-          lastStatus = 503;
+          lastStatus = 503; unreachable = true;
           lastDetail = err instanceof Error ? err.message : 'Network error';
           console.warn('bridge_upstream_error', JSON.stringify({
             provider: route.provider, model: route.model, status: 0, stream,
@@ -621,7 +624,7 @@ export class ResponsesBridge {
 
         if (!upstreamRes.ok) {
           clearTimeout(deadline);
-          lastStatus = upstreamRes.status;
+          lastStatus = upstreamRes.status; unreachable = false;
           lastDetail = await upstreamRes.text().catch(() => `HTTP ${upstreamRes.status}`);
           console.warn('bridge_upstream_error', JSON.stringify({
             provider: route.provider, model: route.model, status: upstreamRes.status, stream,

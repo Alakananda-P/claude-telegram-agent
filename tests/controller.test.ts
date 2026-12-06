@@ -1325,6 +1325,48 @@ test('typed commands and reply-keyboard text never approve; /memory clear asks f
   await bot.handle(message('/memory')); assert.doesNotMatch(replies.at(-1)!, /Keep this note/);
 });
 
+test('WhatsApp: sends wait for a tap on the tracked wa- panel; typed, forged and model calls never send; tools and prompt are wired', async () => {
+  const { bot, replies, sender, tap, root } = await setup();
+  const sent: string[] = []; let handlers: Record<string, (a: unknown) => void> = {};
+  bot.whatsappFactory = async ({ authDir }) => { await writeFile(path.join(authDir, 'creds.json'), JSON.stringify({ me: { id: '1@s.whatsapp.net' } })); return { registered: true, socket: {
+    ev: { on: (e: string, h: (a: unknown) => void) => { handlers[e] = h; } }, user: { id: '919999999999@s.whatsapp.net' },
+    async sendMessage(jid: string, c: Record<string, unknown>) { sent.push(`${jid}:${c.text}`); return { key: { id: 'S1' } }; },
+    async requestPairingCode() { return 'ABCD1234'; }, async onWhatsApp() { return []; }, async groupFetchAllParticipating() { return {}; }, async logout() {}, end() {} } }; };
+  const wa = bot.whatsapp()!;
+  await wa.connect('qr'); handlers['connection.update']({ connection: 'open' }); await new Promise(r => setTimeout(r, 5));
+  handlers['messaging-history.set']({ contacts: [{ id: '919876543210@s.whatsapp.net', name: 'Rahul' }], chats: [{ id: '919876543210@s.whatsapp.net', unreadCount: 1 }], messages: [] });
+  // Through the real MCP tool layer, as the model would call it.
+  const server = workspaceServer({ root, project: 'default', automation: new Automation(await StateStore.open(path.join(root, 's.json'))), deliver: async () => {}, backup: async () => {}, whatsapp: () => wa });
+  const client = new Client({ name: 'wa', version: '1' }), [a, b] = InMemoryTransport.createLinkedPair();
+  await server.instance.connect(b); await client.connect(a);
+  const tools = (await client.listTools()).tools.map(t => t.name);
+  for (const name of ['wa_status', 'wa_connect', 'wa_list_chats', 'wa_read_chat', 'wa_search', 'wa_unread', 'wa_send_text', 'wa_logout', 'wa_withdraw']) { assert.ok(tools.includes(name), name); assert.ok(AUTO_WORKSPACE_TOOL_NAMES.includes('mcp__workspace__' + name)); }
+  const staged = await client.callTool({ name: 'wa_send_text', arguments: { to: 'Rahul', text: 'Namaste' } });
+  assert.ok(!staged.isError); assert.match(JSON.stringify(staged.content), /approvalRequested/);
+  const listed = await client.callTool({ name: 'wa_list_chats', arguments: {} });
+  assert.match(JSON.stringify(listed.content), /Rahul/);
+  await client.close();
+  assert.equal(sent.length, 0, 'staging sends nothing');
+  const id = (JSON.parse((staged.content as { text: string }[])[0].text) as { id: string }).id;
+  const panel = sender.panelMessageId(123, 'wa-' + id)!;
+  assert.match(replies.find(r => r.startsWith('Send this WhatsApp message?'))!, /To: Rahul \(\+91 98765 43210\)\n\nMessage \(exactly as sent\):\nNamaste/);
+  await bot.handle(message('/waok ' + id)); assert.match(replies.at(-1)!, /Approvals work only by tapping/); assert.equal(sent.length, 0);
+  await tap('waok ' + id, panel + 7); assert.match(replies.at(-1)!, /not on the current approval message/); assert.equal(sent.length, 0);
+  await tap('waok ' + id, panel); await bot.idle(); await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(sent, ['919876543210@s.whatsapp.net:Namaste']);
+  assert.match(replies.at(-1)!, /WhatsApp message sent to Rahul/);
+  await bot.stop();
+});
+
+test('WhatsApp tools can be switched off with WHATSAPP_TOOLS=false', async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'tg-wa-off-'));
+  const config = loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'test-only', DATA_DIR: dataDir, WHATSAPP_TOOLS: 'false' });
+  assert.equal(config.whatsappTools, false);
+  const bot = new Controller(config, await StateStore.open(path.join(dataDir, 'bot', 'state.json')), { async send() {}, async sendFile() {}, async download() { return Buffer.from(''); }, async temporary() { return 1; }, async edit() {}, async remove() {}, async typing() {} }, { async run() { return { text: '', session: 's', cumulativeCost: 0 }; } });
+  assert.equal(bot.whatsapp(), undefined);
+  assert.throws(() => loadConfig({ TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw', TELEGRAM_OWNER_ID: '123', ANTHROPIC_API_KEY: 'x', WHATSAPP_TOOLS: 'maybe' }), /WHATSAPP_TOOLS must be true or false/);
+});
+
 test('Render env buttons bind to their renv- panel scope (first 8 token characters)', async () => {
   const { replies, tap, sender } = await setup();
   const token = '0123456789abcdef';
