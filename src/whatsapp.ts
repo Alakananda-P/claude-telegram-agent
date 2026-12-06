@@ -691,6 +691,8 @@ export class WhatsAppBridge {
     const chat = this.resolve(a.chat);
     const m = chat.messages.find(x => x.id === a.message_id);
     if (!m) throw new WhatsAppError('No message with that id in this chat. Use wa_read_chat to get message ids.');
+    const mediaKinds = /photo|video|audio|voice|document|sticker/;
+    if (!m.media && mediaKinds.test(m.kind)) throw new WhatsAppError(`This ${m.kind} arrived before media downloads were added (Phase 2), so its download keys were never stored and it cannot be opened here. Open it on the phone, or ask the sender to send it again.`);
     if (!m.media) throw new WhatsAppError(`That message is ${m.kind}, not a photo, video, audio, document or sticker.`);
     if (m.media.unavailable) throw new WhatsAppError('This is a view-once message: WhatsApp shows it only on the phone and never sends its content to linked devices, so it cannot be opened here.');
     if (m.media.size && m.media.size > WA_FILE_LIMIT) throw new WhatsAppError(`The file is ${Math.round(m.media.size / 1048576)} MB; the limit is ${WA_FILE_LIMIT / 1048576} MB.`);

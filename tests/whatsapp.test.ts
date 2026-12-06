@@ -641,3 +641,12 @@ test('phase 2 final: a planted cache file is never trusted; downloads run one at
   await assert.rejects(t.wa.requestDelete({ chat: RAHUL, message_id: 'M2', for_everyone: false }), /30 WhatsApp messages per hour/);
   await t.wa.stop();
 });
+
+test('phase 2 fix: media stored before Phase 2 explains why it cannot be opened', async () => {
+  const t = await withMedia();
+  const w = t.wa as unknown as { data: { chats: Record<string, { messages: { id: string; kind: string; media?: unknown }[] }> } };
+  w.data.chats[RAHUL].messages.push({ id: 'OLDPIC', fromMe: false, ts: 1764800000, kind: 'photo', text: '' } as never);
+  await assert.rejects(t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'OLDPIC' }), /arrived before media downloads were added \(Phase 2\)/);
+  await assert.rejects(t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'M1' }), /That message is text, not a photo/);
+  await t.wa.stop();
+});
