@@ -46,6 +46,7 @@ import type { GoogleToolContext } from './google-tools.js';
 import { richMessageText } from './formatting.js';
 import { reviewDependencies, DependencyReviewError, DEPENDENCY_FILES } from './upgrade-deps.js';
 import { WhatsAppBridge, WA_CALLBACK, type WaSocketFactory } from './whatsapp.js';
+import { RemotePcService, REMOTE_PC_CALLBACK } from './remote-pc.js';
 const GIT_BIN = systemBinary('git');
 /** The only push destination for a bot upgrade (anchored: no prefix host can hide in front). */
 const UPGRADE_REMOTE = /^(?:https:\/\/github\.com\/|git@github\.com:)Alakananda-P\/claude-telegram-agent(?:\.git)?$/i;
@@ -555,6 +556,19 @@ export class Controller {
       file: async (name, bytes, caption) => { if (bytes.byteLength > 49_000_000) throw new Error('too large to preview'); await this.say(caption, true); await this.messenger.sendFile(this.config.owner, name, bytes); },
     }, this.whatsappFactory, configSecrets(this.config));
   }
+  private remotePcService?: RemotePcService;
+  /** Remote PC Agent (Prototype): WebSocket bridge over cloudflared/local ws:// with inline Approve/Revert panels. */
+  remotePc(): RemotePcService {
+    return this.remotePcService ??= new RemotePcService(this.config.dataDir, {
+      panel: async (text, buttons, scope, ttlMs) => {
+        if (!this.messenger.panel) throw new Error('Approval panels are unavailable.');
+        await this.messenger.panel(this.config.owner, text, buttons, undefined, scope, ttlMs);
+        return this.messenger.panelMessageId?.(this.config.owner, scope) ?? this.store.data.uiMessages?.findLast(m => m.chat === this.config.owner && m.kind === 'panel' && m.scope === scope)?.id;
+      },
+      dismiss: scope => this.dismiss(scope),
+      say: text => this.say(text, true),
+    });
+  }
   googleContext(root: string): GoogleToolContext | undefined { const service = this.googleService(); return service ? { service, root } : undefined; }
   async pollAnswer(answer: PollAnswer): Promise<void> {
     if (!this.messenger.gameCall) return;
@@ -596,6 +610,8 @@ export class Controller {
       if (wa) { const job: Promise<void> = wa.decide(data, callback.message.message_id).catch(() => this.say('That WhatsApp action could not be completed. Ask Myra to check wa_status.')).catch(() => {}).finally(() => this.postAnswer.delete(job)); this.postAnswer.add(job); }
       return;
     }
+    // Remote PC approvals & 1-tap revert (rpcok/rpcno/rpcrev <16-hex>): only from the tracked host panel.
+    if (REMOTE_PC_CALLBACK.test(data)) { void this.remotePc().decide(data, callback.message.message_id).catch(() => this.say('That Remote PC action could not be completed. Ask Myra to check pc_status.').catch(() => {})); return; }
     // R2-3: Render env approvals: only a tap on the tracked host panel; runs off the polling loop (Render calls can be slow).
     if (RENDER_ENV_CALLBACK.test(data)) { void this.renderEnv().decide(data, callback.message.message_id).catch(() => this.say('That Render env action could not be completed. Check Render before retrying.').catch(() => {})); return; }
     // Google approvals run only from the owner's tap on a host panel (telegram_call refuses callback buttons).
@@ -634,6 +650,8 @@ export class Controller {
     if ((m = /^upgrade(?:confirm|cancel) (\S+)$/.exec(data))) return 'upgrade-' + m[1];
     if ((m = /^profile(?:ok|no) (\S+)$/.exec(data))) return 'profile-' + m[1];
     if ((m = WA_CALLBACK.exec(data))) return 'wa-' + m[2];
+    // Remote PC panels (remote-pc.ts): rpcok/rpcno/rpcrev <16-hex token>, panel scope rpc-<first 8>.
+    if ((m = /^rpc(?:ok|no|rev) ([a-f0-9]{8})(?:[a-f0-9]{8})?$/.exec(data))) return 'rpc-' + m[1];
     // Render env panels (render-env.ts): renvapply/renvdeploy/renvno <16-hex token>, panel scope renv-<first 8>.
     if ((m = /^renv(?:apply|deploy|ok|no) ([a-f0-9]{8})(?:[a-f0-9]{8})?$/.exec(data))) return 'renv-' + m[1];
     if (/^plan(?:ok|no) /.test(data)) return 'plan-approval';
@@ -727,6 +745,7 @@ export class Controller {
     if (this.messenger.gameCall) this.gameHost().restore();
     // A saved WhatsApp login reconnects in the background; failures only show in wa_status.
     void this.whatsapp()?.resume().catch(() => {});
+    void this.remotePc().resume().catch(() => {});
     // M6: only a failed state save pauses new tasks; any other tick error is logged and retried in 5 s.
     const tick = () => void this.tick().catch(error => {
       if (error instanceof StateSaveError) { this.persistenceFailed = true; console.error('Automation storage failed; queue stopped.'); }
@@ -746,6 +765,7 @@ export class Controller {
     await this.idle();
     await this.background.stop();
     await this.whatsappBridge?.stop();
+    await this.remotePcService?.stop();
   }
 
   private async say(text: string, persistent = false, scope?: string): Promise<void> {
@@ -1558,7 +1578,7 @@ export class Controller {
         attachedFiles: task.attachedFiles,
         settings: selected, memoryEnabled: this.store.data.memoryEnabled !== false, sessions: this.sessions.scoped(task.chatKey, project), projects: projectTools, steering: active.input,
         planApproval: task.interactive ? (plan, signal) => this.askPlan(active, plan, signal) : undefined, planMode: task.planMode,
-        workspace: { root: cwd, project, renderEnv: { list: () => this.renderEnv().list(), request: (changes, reason) => this.renderEnv().request(changes, reason) }, google: this.googleContext(cwd), ...(this.whatsapp() ? { whatsapp: () => this.whatsapp()! } : {}), upgrades: { publish: (directory, summary) => this.publishBotUpgrade(cwd, directory, summary) }, profile: this.messenger.botProfile ? { get: () => this.messenger.botProfile!(), request: change => this.requestProfileChange(cwd, change) } : undefined, background: {
+        workspace: { root: cwd, project, renderEnv: { list: () => this.renderEnv().list(), request: (changes, reason) => this.renderEnv().request(changes, reason) }, google: this.googleContext(cwd), ...(this.whatsapp() ? { whatsapp: () => this.whatsapp()! } : {}), remotePc: () => this.remotePc(), upgrades: { publish: (directory, summary) => this.publishBotUpgrade(cwd, directory, summary) }, profile: this.messenger.botProfile ? { get: () => this.messenger.botProfile!(), request: change => this.requestProfileChange(cwd, change) } : undefined, background: {
           start: async input => { const job = await this.background.start({ ...input, root: cwd, project, chatKey: this.resolveChat(task.chatKey) }); if (!this.jobStatus.has(job.id)) this.jobStatus.set(job.id, new LiveStatus(this.messenger, this.config.owner, `Background job “${job.name}”`, this.statusIntervalMs, Date.now, () => this.background.activity(job.id))); this.syncBackgroundTyping(); return job; },
           list: (offset, limit) => this.background.list(offset, limit), read: (id, offset, limit) => this.background.read(id, offset, limit), cancel: id => this.background.cancel(id)
         }, telegram: this.messenger.listBotMessages && this.messenger.deleteBotMessages ? {

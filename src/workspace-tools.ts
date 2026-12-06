@@ -12,11 +12,13 @@ import { googleTools, GOOGLE_TOOL_NAMES, type GoogleToolContext } from './google
 import { renderEnvTools, RENDER_ENV_TOOL_NAMES, type RenderEnvTools } from './render-env.js';
 import { whatsappTools, WHATSAPP_TOOL_NAMES } from './whatsapp-tools.js';
 import type { WhatsAppBridge } from './whatsapp.js';
+import { remotePcTools, REMOTE_PC_TOOL_NAMES } from './remote-pc-tools.js';
+import type { RemotePcService } from './remote-pc.js';
 
 const names = ['clock', 'list_schedules', 'create_schedule', 'edit_schedule', 'manage_schedule', 'list_tasks', 'manage_task', 'edit_image', 'validate_bill', 'deliver_file', 'request_backup', 'transcribe_media', 'list_telegram_messages', 'delete_telegram_messages', 'start_background_job', 'list_background_jobs', 'read_background_job', 'cancel_background_job', 'publish_bot_upgrade', 'get_bot_profile', 'set_bot_profile', 'telegram_call', 'clear_reactions', 'play_game', 'stop_game', 'game_results', ...RENDER_ENV_TOOL_NAMES];
 export const WORKSPACE_TOOL_NAMES = names.map(n => 'mcp__workspace__' + n);
 // Script execution receives normal SDK auto-mode review, never blanket approval.
-export const AUTO_WORKSPACE_TOOL_NAMES = [...WORKSPACE_TOOL_NAMES.filter(n => n !== 'mcp__workspace__start_background_job'), ...GOOGLE_TOOL_NAMES, ...WHATSAPP_TOOL_NAMES];
+export const AUTO_WORKSPACE_TOOL_NAMES = [...WORKSPACE_TOOL_NAMES.filter(n => n !== 'mcp__workspace__start_background_job'), ...GOOGLE_TOOL_NAMES, ...WHATSAPP_TOOL_NAMES, ...REMOTE_PC_TOOL_NAMES];
 export interface BackgroundTools {
   start: (input: { name: string; script: string; runtime: BackgroundJob['runtime']; args?: string[]; timeoutMs?: number }) => Promise<BackgroundJob>;
   list: (offset?: number, limit?: number) => BackgroundJob[];
@@ -41,7 +43,7 @@ export function reactionIds(a: { message_ids?: number[]; from_id?: number; to_id
 }
 export interface UpgradeTools { publish: (directory: string, summary: string) => Promise<{ id: string; commit: string; files: string[] }>; }
 export interface GameTools { play: (input: PlayInput) => Promise<unknown>; stop: () => Promise<unknown>; status: () => { active: unknown }; results: (limit?: number) => { results: unknown[] } }
-export interface WorkspaceContext { whatsapp?: () => WhatsAppBridge; renderEnv?: RenderEnvTools; google?: GoogleToolContext; secrets?: string[]; background?: BackgroundTools; telegram?: TelegramTools; telegramApi?: TelegramApiTools; upgrades?: UpgradeTools; profile?: ProfileTools; games?: GameTools; root: string; project: string; automation: Automation; deliver: (file: string, preview?: string) => Promise<void>; backup: () => Promise<void>; transcribe?: (file: string, language?: string) => Promise<Transcript> }
+export interface WorkspaceContext { whatsapp?: () => WhatsAppBridge; remotePc?: () => RemotePcService; renderEnv?: RenderEnvTools; google?: GoogleToolContext; secrets?: string[]; background?: BackgroundTools; telegram?: TelegramTools; telegramApi?: TelegramApiTools; upgrades?: UpgradeTools; profile?: ProfileTools; games?: GameTools; root: string; project: string; automation: Automation; deliver: (file: string, preview?: string) => Promise<void>; backup: () => Promise<void>; transcribe?: (file: string, language?: string) => Promise<Transcript> }
 export function workspaceServer(c: WorkspaceContext) {
   const toolResult = (work: () => unknown | Promise<unknown>) => sharedToolResult(work, c.secrets);
   const respond = toolResult;
@@ -86,6 +88,7 @@ export function workspaceServer(c: WorkspaceContext) {
     tool('request_backup', 'Send an encrypted backup of chats, shared memory and schedules to the owner. No credentials are included.', {}, () => toolResult(async () => { await c.backup(); return { delivered: true }; }), options),
     ...renderEnvTools(c.renderEnv, toolResult),
     ...(c.whatsapp ? whatsappTools(c.whatsapp, toolResult, { root: c.root, transcribe: c.transcribe }) : []),
+    ...(c.remotePc ? remotePcTools(c.remotePc, toolResult, c.root) : []),
     ...(c.google ? googleTools(c.google, toolResult) : []),
   ] });
 }
