@@ -55,7 +55,8 @@ export class Backups {
           if (depth > 6) return;
           for (const e of await readdir(path.join(base, p.name, rel), { withFileTypes: true })) {
             const name = rel ? rel + '/' + e.name : e.name;
-            if (e.isSymbolicLink() || secretPath(name) || ['node_modules', '.venv', 'venv', '.git', '.cache'].includes(e.name)) continue;
+            // tmp/whatsapp: downloaded WhatsApp media is kept 24 hours only and never goes into backups.
+            if (e.isSymbolicLink() || secretPath(name) || ['node_modules', '.venv', 'venv', '.git', '.cache'].includes(e.name) || name === 'tmp/whatsapp') continue;
             if (credentialFile(name) && (e.isFile() || e.isDirectory())) { skipped.push({ project: p.name, path: name + (e.isDirectory() ? '/' : ''), reason: 'credential file' }); continue; }
             if (e.isDirectory()) await walk(name, depth + 1);
             else if (e.isFile()) {

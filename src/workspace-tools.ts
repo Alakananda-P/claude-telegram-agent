@@ -85,7 +85,7 @@ export function workspaceServer(c: WorkspaceContext) {
     tool('deliver_file', 'Send a completed project file or clarification image directly to the owner, with a short preview. Do not send credentials. Files up to 49 MB.', { file: z.string(), preview: z.string().max(500).optional() }, a => toolResult(async () => { await c.deliver(a.file, a.preview); return { delivered: true }; }), options),
     tool('request_backup', 'Send an encrypted backup of chats, shared memory and schedules to the owner. No credentials are included.', {}, () => toolResult(async () => { await c.backup(); return { delivered: true }; }), options),
     ...renderEnvTools(c.renderEnv, toolResult),
-    ...(c.whatsapp ? whatsappTools(c.whatsapp, toolResult) : []),
+    ...(c.whatsapp ? whatsappTools(c.whatsapp, toolResult, { root: c.root, transcribe: c.transcribe }) : []),
     ...(c.google ? googleTools(c.google, toolResult) : []),
   ] });
 }

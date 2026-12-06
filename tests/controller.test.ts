@@ -1340,7 +1340,7 @@ test('WhatsApp: sends wait for a tap on the tracked wa- panel; typed, forged and
   const client = new Client({ name: 'wa', version: '1' }), [a, b] = InMemoryTransport.createLinkedPair();
   await server.instance.connect(b); await client.connect(a);
   const tools = (await client.listTools()).tools.map(t => t.name);
-  for (const name of ['wa_status', 'wa_connect', 'wa_list_chats', 'wa_read_chat', 'wa_search', 'wa_unread', 'wa_send_text', 'wa_logout', 'wa_withdraw']) { assert.ok(tools.includes(name), name); assert.ok(AUTO_WORKSPACE_TOOL_NAMES.includes('mcp__workspace__' + name)); }
+  for (const name of ['wa_status', 'wa_connect', 'wa_list_chats', 'wa_read_chat', 'wa_search', 'wa_unread', 'wa_read_media', 'wa_transcribe', 'wa_send_text', 'wa_send_file', 'wa_react', 'wa_forward', 'wa_edit', 'wa_delete', 'wa_logout', 'wa_withdraw']) { assert.ok(tools.includes(name), name); assert.ok(AUTO_WORKSPACE_TOOL_NAMES.includes('mcp__workspace__' + name)); }
   const staged = await client.callTool({ name: 'wa_send_text', arguments: { to: 'Rahul', text: 'Namaste' } });
   assert.ok(!staged.isError); assert.match(JSON.stringify(staged.content), /approvalRequested/);
   const listed = await client.callTool({ name: 'wa_list_chats', arguments: {} });
@@ -1355,6 +1355,29 @@ test('WhatsApp: sends wait for a tap on the tracked wa- panel; typed, forged and
   await tap('waok ' + id, panel); await bot.idle(); await new Promise(r => setTimeout(r, 20));
   assert.deepEqual(sent, ['919876543210@s.whatsapp.net:Namaste']);
   assert.match(replies.at(-1)!, /WhatsApp message sent to Rahul/);
+  await bot.stop();
+});
+
+test('WhatsApp voice notes are transcribed through the tool without sending anything to Telegram', async () => {
+  const { bot, root } = await setup();
+  let handlers: Record<string, (a: unknown) => void> = {};
+  bot.whatsappFactory = async ({ authDir }) => { await writeFile(path.join(authDir, 'creds.json'), JSON.stringify({ me: { id: '1@s.whatsapp.net' } })); return { registered: true, socket: {
+    ev: { on: (e: string, h: (a: unknown) => void) => { handlers[e] = h; } }, user: { id: '919999999999@s.whatsapp.net' },
+    async sendMessage() { throw new Error('must not send'); }, async requestPairingCode() { return ''; }, async onWhatsApp() { return []; }, async groupFetchAllParticipating() { return {}; }, async logout() {}, end() {} } }; };
+  const wa = bot.whatsapp()!;
+  wa.downloader = async () => Buffer.from('OggS-voice');
+  await wa.connect('qr'); handlers['connection.update']({ connection: 'open' }); await new Promise(r => setTimeout(r, 5));
+  handlers['messages.upsert']({ type: 'notify', messages: [{ key: { remoteJid: '919876543210@s.whatsapp.net', id: 'V1' }, message: { audioMessage: { ptt: true, mimetype: 'audio/ogg; codecs=opus' } }, messageTimestamp: 1764900000 }] });
+  const heard: string[] = [];
+  const server = workspaceServer({ root, project: 'default', automation: new Automation(await StateStore.open(path.join(root, 's2.json'))), deliver: async () => { throw new Error('must not deliver'); }, backup: async () => {}, whatsapp: () => wa,
+    transcribe: async file => { heard.push(file); return { text: 'Kal 5 baje maal bhej dena', language: 'hi', words: [], textFile: 'x.txt', jsonFile: 'x.json' } as never; } });
+  const client = new Client({ name: 'wa2', version: '1' }), [a, b] = InMemoryTransport.createLinkedPair();
+  await server.instance.connect(b); await client.connect(a);
+  const out = await client.callTool({ name: 'wa_transcribe', arguments: { chat: '919876543210', message_id: 'V1' } });
+  await client.close();
+  assert.ok(!out.isError, JSON.stringify(out.content));
+  assert.match(JSON.stringify(out.content), /Kal 5 baje maal bhej dena/);
+  assert.equal(heard.length, 1); assert.match(heard[0], /^tmp\/whatsapp\/voice-note-2025-12-05-[0-9a-f]{16}\.ogg$/);
   await bot.stop();
 });
 

@@ -117,9 +117,10 @@ test('R2-2: /backup files skips and lists credential files and credential-bearin
   await put('token.json', '{}'); await put('google/client_secret_9.json', '{}'); await put('kaggle.json', '{}'); await put('server.pem', 'x');
   await put('bot/google/token.json', '{}'); await put('keys/deploy_key.txt', '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n');
   await put('config/app.txt', 'configured private-secret inside'); await put('oauth.txt', 'refresh 1//0' + 'a'.repeat(40));
+  await put('tmp/whatsapp/photo-2026-12-06-abcd.jpg', 'downloaded whatsapp media'); await put('tmp/keep.txt', 'kept');
   const { bytes, skipped } = await source.backups.exportReport(true);
   const decoded = source.backups.decode(bytes);
-  assert.deepEqual(decoded.files.map(f => f.path).sort(), ['docs/notes.md', 'report.csv']);
+  assert.deepEqual(decoded.files.map(f => f.path).sort(), ['docs/notes.md', 'report.csv', 'tmp/keep.txt'], 'downloaded WhatsApp media (tmp/whatsapp) is never backed up');
   assert.deepEqual(skipped.filter(s => s.reason === 'credential file').map(s => s.path).sort(), ['.env', '.env.local', '.secrets/', '.ssh/', 'bot/google/', 'google/client_secret_9.json', 'kaggle.json', 'server.pem', 'token.json']);
   assert.deepEqual(skipped.filter(s => s.reason === 'contains a key or token').map(s => s.path).sort(), ['config/app.txt', 'keys/deploy_key.txt', 'oauth.txt']);
   assert.ok(!bytes.includes(Buffer.from('private-secret')));

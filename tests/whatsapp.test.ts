@@ -20,6 +20,8 @@ class FakeSocket implements WaSocket {
   async onWhatsApp(n: string) { return n === '14155550123' ? [{ jid: '14155550123@s.whatsapp.net', exists: true }] : []; }
   async groupFetchAllParticipating() { return { [GROUP]: { id: GROUP, subject: 'Office Team' } }; }
   async logout() { this.loggedOut++; }
+  modified: { mod: Record<string, unknown>; jid: string }[] = [];
+  async chatModify(mod: Record<string, unknown>, jid: string) { this.modified.push({ mod, jid }); }
   end() { this.ended++; }
 }
 const tick = () => new Promise(r => setTimeout(r, 5));
@@ -31,18 +33,19 @@ async function setup(opts: { saved?: boolean; linkOnStart?: boolean } = {}) {
   const sockets: FakeSocket[] = [];
   const factory: WaSocketFactory = async ({ authDir }) => { const s = new FakeSocket(); sockets.push(s); if (opts.linkOnStart !== false) await writeFile(path.join(authDir, 'creds.json'), JSON.stringify({ me: { id: ME }, registered: true })); return { socket: s, registered: true }; };
   if (opts.saved) { await mkdir(path.join(dataDir, 'bot', 'whatsapp', 'auth'), { recursive: true }); await writeFile(path.join(dataDir, 'bot', 'whatsapp', 'auth', 'creds.json'), JSON.stringify({ me: { id: ME } })); }
-  const said: string[] = [], panels: { text: string; buttons: Buttons; scope: string; id: number }[] = [], dismissed: string[] = [], photos: { name: string; bytes: Uint8Array; caption: string }[] = [];
+  const said: string[] = [], panels: { text: string; buttons: Buttons; scope: string; id: number }[] = [], dismissed: string[] = [], photos: { name: string; bytes: Uint8Array; caption: string }[] = [], previews: { name: string; bytes: Uint8Array; caption: string }[] = [];
   let next = 100, clock = Date.parse('2026-12-05T10:00:00Z');
   const host: WhatsAppHost = {
     async panel(text, buttons, scope) { const id = ++next; panels.push({ text, buttons, scope, id }); return id; },
     async dismiss(scope) { dismissed.push(scope); }, async say(text) { said.push(text); },
     async photo(name, bytes, caption) { photos.push({ name, bytes, caption }); },
+    async file(name, bytes, caption) { previews.push({ name, bytes, caption }); },
   };
   const wa = new WhatsAppBridge(dataDir, host, factory, ['super-secret-config-value'], () => clock);
   wa.resumeDelayMs = () => 0;
   const advance = (ms: number) => { clock += ms; };
   const tap = (verb: 'ok' | 'no', p = panels.at(-1)!) => wa.decide(`wa${verb} ${p.scope.slice(3)}`, p.id);
-  return { wa, dataDir, sockets, said, panels, dismissed, photos, advance, tap };
+  return { wa, dataDir, sockets, said, panels, dismissed, photos, previews, advance, tap };
 }
 async function connected() {
   const t = await setup();
@@ -391,5 +394,250 @@ test('re-review: a message reusing a stored id from another sender never overwri
   t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: GROUP, id: 'G1', fromMe: false, participant: '918888888888@s.whatsapp.net' }, message: { conversation: 'fake' } }] });
   assert.equal(((await t.wa.readChat({ chat: GROUP })).messages as { text: string }[])[0].text, 'invoice 42');
   await assert.rejects(t.wa.requestSend({ to: RAHUL, text: 'aㅤㅤb' }), /invisible/);
+  await t.wa.stop();
+});
+
+// ----- Phase 2: media, voice notes, files, reactions, forward, edit, delete -----
+async function withMedia() {
+  const t = await connected();
+  const root = path.join(t.dataDir, 'proj'); await mkdir(root, { recursive: true });
+  const downloads: string[] = [];
+  t.wa.downloader = async (raw, _s, limit) => { if ((raw as { key: { id: string } }).key.id === 'LIAR') { if (limit < 5_000_000) throw new (await import('../src/whatsapp.js')).MediaTooLarge(); } const id = String((raw as { key: { id: string } }).key.id); downloads.push(id); if (id === 'GONE') throw new Error('410'); return Buffer.from('bytes-of-' + id); };
+  t.s.emit('messages.upsert', { type: 'notify', messages: [
+    { key: { remoteJid: RAHUL, id: 'PDF1' }, message: { documentMessage: { fileName: 'Bill 42.pdf', mimetype: 'application/pdf', fileLength: 2048, mediaKey: 'k' } }, messageTimestamp: 1764900500 },
+    { key: { remoteJid: RAHUL, id: 'VN1' }, message: { audioMessage: { ptt: true, mimetype: 'audio/ogg; codecs=opus', seconds: 7, mediaKey: 'k' } }, messageTimestamp: 1764900510 },
+    { key: { remoteJid: RAHUL, id: 'IMG1' }, message: { imageMessage: { caption: 'stock', mimetype: 'image/jpeg', mediaKey: 'k' } }, messageTimestamp: 1764900520 },
+    { key: { remoteJid: RAHUL, id: 'VO1' }, message: { viewOnceMessageV2: { message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg', mediaKey: 'k' } } } }, messageTimestamp: 1764900530 },
+    { key: { remoteJid: RAHUL, id: 'VO2', isViewOnce: true }, messageTimestamp: 1764900540 },
+    { key: { remoteJid: RAHUL, id: 'GONE' }, message: { imageMessage: { mimetype: 'image/png', mediaKey: 'k' } }, messageTimestamp: 1764900550 },
+  ] });
+  return { ...t, root, downloads };
+}
+
+test('phase 2: media is listed with details and downloaded only into the project tmp folder, never delivered', async () => {
+  const t = await withMedia();
+  const msgs = (await t.wa.readChat({ chat: RAHUL })).messages as { id: string; kind: string; media?: { fileName?: string; download?: string; note?: string; viewOnce?: boolean } }[];
+  assert.equal(msgs.find(m => m.id === 'PDF1')!.media!.fileName, 'Bill 42.pdf');
+  assert.equal(msgs.find(m => m.id === 'VN1')!.kind, 'voice note');
+  assert.equal(msgs.find(m => m.id === 'VO1')!.kind, 'view-once photo');
+  assert.match(msgs.find(m => m.id === 'VO2')!.media!.note!, /only on the phone/);
+  assert.equal(t.downloads.length, 0, 'listing downloads nothing');
+  const pdf = await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'PDF1' });
+  assert.match(String(pdf.file), /^tmp\/whatsapp\/document-2025-12-05-[0-9a-f]{16}\.pdf$/);
+  assert.equal(await readFile(path.join(t.root, String(pdf.file)), 'utf8'), 'bytes-of-PDF1');
+  assert.match(String(pdf.note), /Do NOT send it to the owner on Telegram/);
+  assert.equal(t.photos.length, 0); assert.equal(t.s.sent.length, 0, 'nothing sent anywhere');
+  await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'PDF1' }); assert.equal(t.downloads.length, 1, 'cached');
+  assert.match(String((await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'VN1' })).file), /\.ogg$/);
+  const vo = await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'VO1' });
+  assert.equal(vo.viewOnce, true); assert.match(String(vo.note), /never save a copy elsewhere, forward or deliver/);
+  await assert.rejects(t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'VO2' }), /view-once message: WhatsApp shows it only on the phone/);
+  await assert.rejects(t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'GONE' }), /could not deliver this media/);
+  await assert.rejects(t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'M1' }), /not a photo, video/);
+  await t.wa.stop();
+});
+
+test('phase 2: downloaded media expires after 24 hours; oversize media is refused', async () => {
+  const t = await withMedia();
+  await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'IMG1' });
+  const { utimes } = await import('node:fs/promises');
+  const file = path.join(t.root, String((await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'IMG1' })).file));
+  await utimes(file, new Date(Date.parse('2026-12-03T00:00:00Z')), new Date(Date.parse('2026-12-03T00:00:00Z')));
+  await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'PDF1' });
+  await assert.rejects(stat(file), 'swept after 24 h');
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'BIG' }, message: { videoMessage: { fileLength: 150 * 1024 * 1024, mimetype: 'video/mp4' } } }] });
+  await assert.rejects(t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'BIG' }), /150 MB; the limit is 100 MB/);
+  await t.wa.stop();
+});
+
+test('phase 2: reactions from others are recorded and shown', async () => {
+  const t = await withMedia();
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'R1' }, message: { reactionMessage: { key: { id: 'M1' }, text: '👍' } } }] });
+  const m1 = ((await t.wa.readChat({ chat: RAHUL })).messages as { id: string; reactions?: string[] }[]).find(m => m.id === 'M1')!;
+  assert.deepEqual(m1.reactions, ['Rahul Sharma (+91 98765 43210): 👍']);
+  await t.wa.stop();
+});
+
+test('phase 2: sending a file stages a panel with name, size and caption; the approved bytes are what is sent', async () => {
+  const t = await withMedia();
+  await writeFile(path.join(t.root, 'invoice.pdf'), 'PDFDATA');
+  await writeFile(path.join(t.root, 'photo.jpg'), 'JPG');
+  await t.wa.requestSendFile(t.root, { to: 'Rahul', file: 'invoice.pdf', caption: 'March ka bill' });
+  assert.match(t.panels.at(-1)!.text, /^Send this file on WhatsApp\?\n\nTo: Rahul Sharma \(\+91 98765 43210\)\nFile: invoice\.pdf \(1 KB, sent as document\)\n\nCaption \(exactly as sent\):\nMarch ka bill\n\nThe file sent just above is exactly what goes out/);
+  assert.equal(Buffer.from(t.previews.at(-1)!.bytes).toString(), 'PDFDATA', 'the owner sees the exact staged file before the panel');
+  await writeFile(path.join(t.root, 'invoice.pdf'), 'CHANGED AFTER APPROVAL REQUEST');
+  assert.equal(t.s.sent.length, 0);
+  await t.tap('ok');
+  assert.equal(t.s.sent.length, 1);
+  const c = t.s.sent[0].content as { document: Buffer; mimetype: string; fileName: string; caption: string };
+  assert.equal(c.document.toString(), 'PDFDATA', 'the bytes shown at approval time'); assert.equal(c.mimetype, 'application/pdf'); assert.equal(c.fileName, 'invoice.pdf'); assert.equal(c.caption, 'March ka bill');
+  await t.wa.requestSendFile(t.root, { to: GROUP, file: 'photo.jpg' });
+  assert.match(t.panels.at(-1)!.text, /sent as photo\)\nNo caption\./);
+  await t.tap('ok'); assert.ok((t.s.sent[1].content as { image: Buffer }).image);
+  await assert.rejects(t.wa.requestSendFile(t.root, { to: RAHUL, file: '../etc/passwd' }), /not allowed/);
+  await writeFile(path.join(t.root, 'keys.txt'), 'token super-secret-config-value');
+  await assert.rejects(t.wa.requestSendFile(t.root, { to: RAHUL, file: 'keys.txt' }), /API key, password or token/);
+  await assert.rejects(t.wa.requestSendFile(t.root, { to: RAHUL, file: 'photo.jpg', as: 'voice' }), /Only an audio file/);
+  await assert.rejects(t.wa.requestSendFile(t.root, { to: RAHUL, file: 'invoice.pdf', caption: 'x‮' }), /caption contains invisible/);
+  await t.wa.stop();
+});
+
+test('phase 2: a voice note is converted to OGG/Opus with ffmpeg and sent as ptt', async () => {
+  const t = await withMedia();
+  const { execFile } = await import('node:child_process'); const { promisify } = await import('node:util');
+  await promisify(execFile)('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', path.join(t.root, 'note.mp3')]);
+  await t.wa.requestSendFile(t.root, { to: RAHUL, file: 'note.mp3', as: 'voice' });
+  assert.match(t.panels.at(-1)!.text, /sent as a voice note/);
+  assert.equal(t.previews.at(-1)!.name, 'note.ogg'); const previewed = Buffer.from(t.previews.at(-1)!.bytes);
+  // Changing the file after staging changes nothing: the converted audio was fixed at staging.
+  await writeFile(path.join(t.root, 'note.mp3'), 'not audio any more');
+  await t.tap('ok');
+  assert.ok(Buffer.from((t.s.sent[0].content as { audio: Buffer }).audio).equals(previewed), 'the previewed audio is exactly what was sent');
+  const c = t.s.sent[0].content as { audio: Buffer; ptt: boolean; mimetype: string };
+  assert.equal(c.ptt, true); assert.match(c.mimetype, /ogg; codecs=opus/); assert.equal(c.audio.subarray(0, 4).toString(), 'OggS');
+  assert.deepEqual((await (await import('node:fs/promises')).readdir(t.root)).filter(x => x.startsWith('.wa-voice')), [], 'no temporary files');
+  await t.wa.stop();
+});
+
+test('phase 2: react, forward, edit and delete all wait for the tap and send the right WhatsApp payload', async () => {
+  const t = await withMedia();
+  await t.wa.requestReact({ chat: RAHUL, message_id: 'M1', emoji: '👍' });
+  assert.match(t.panels.at(-1)!.text, /^React 👍 on WhatsApp\?\n\nChat: Rahul Sharma \(\+91 98765 43210\)\nMessage from Rahul Sharma \(\+91 98765 43210\): «Bill bhej do»/);
+  assert.equal(t.s.sent.length, 0); await t.tap('ok');
+  assert.deepEqual(t.s.sent[0].content, { react: { text: '👍', key: { remoteJid: RAHUL, id: 'M1', fromMe: false } } });
+  await assert.rejects(t.wa.requestReact({ chat: RAHUL, message_id: 'M1', emoji: 'ok' }), /one emoji/);
+
+  await t.wa.requestForward({ chat: RAHUL, message_id: 'PDF1', to: GROUP });
+  assert.match(t.panels.at(-1)!.text, /Forward this WhatsApp message\?\n\nFrom chat: Rahul Sharma \(\+91 98765 43210\)\nTo: Office Team \(group\) — everyone in the group sees it\n\ndocument: Bill 42\.pdf \(2 KB\)\nNo caption\./);
+  await t.tap('ok');
+  assert.equal(((t.s.sent[1].content as { forward: { key: { id: string } } }).forward.key.id), 'PDF1');
+  await assert.rejects(t.wa.requestForward({ chat: RAHUL, message_id: 'VO1', to: GROUP }), /View-once messages are never forwarded/);
+
+  await t.wa.requestSend({ to: RAHUL, text: 'Bill kal' }); await t.tap('ok');
+  const mine = String(t.s.sent.at(-1) && 'SENT' + t.s.sent.length);
+  await t.wa.requestEdit({ chat: RAHUL, message_id: mine, text: 'Bill aaj' });
+  assert.match(t.panels.at(-1)!.text, /Now: «Bill kal»\n\nNew text \(exactly as sent\):\nBill aaj/);
+  await t.tap('ok');
+  assert.deepEqual(t.s.sent.at(-1)!.content, { text: 'Bill aaj', edit: { remoteJid: RAHUL, id: mine, fromMe: true } });
+  await assert.rejects(t.wa.requestEdit({ chat: RAHUL, message_id: 'M1', text: 'x' }), /Only your own messages/);
+  t.advance(16 * 60_000);
+  await assert.rejects(t.wa.requestEdit({ chat: RAHUL, message_id: mine, text: 'late' }), /15 minutes/);
+
+  await t.wa.requestDelete({ chat: RAHUL, message_id: mine, for_everyone: true });
+  assert.match(t.panels.at(-1)!.text, /Delete this WhatsApp message FOR EVERYONE\?[\s\S]*cannot be undone/);
+  await t.tap('ok');
+  assert.deepEqual(t.s.sent.at(-1)!.content, { delete: { remoteJid: RAHUL, id: mine, fromMe: true } });
+  await assert.rejects(t.wa.requestDelete({ chat: RAHUL, message_id: 'M2', for_everyone: true }), /only be deleted for you/);
+  await t.wa.requestDelete({ chat: RAHUL, message_id: 'M2', for_everyone: false }); await t.tap('ok');
+  assert.deepEqual(t.s.modified[0], { jid: RAHUL, mod: { deleteForMe: { deleteMedia: true, key: { remoteJid: RAHUL, id: 'M2', fromMe: false }, timestamp: 1764900000 } } }, 'seconds, like messageTimestamp');
+  assert.equal(((await t.wa.readChat({ chat: RAHUL })).messages as { id: string; text: string }[]).find(m => m.id === 'M2')!.text, '(deleted)');
+  await t.wa.stop();
+});
+
+test('phase 2 review: a reused id from another sender cannot swap stored media keys', async () => {
+  const t = await withMedia();
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: GROUP, id: 'GM', participant: RAHUL }, message: { imageMessage: { mimetype: 'image/jpeg', mediaKey: 'real', caption: 'real bill' } }, messageTimestamp: 1764900600 }] });
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: GROUP, id: 'GM', participant: '918888888888@s.whatsapp.net' }, message: { imageMessage: { mimetype: 'image/jpeg', mediaKey: 'evil', caption: 'x' } }, messageTimestamp: 1764900601 }] });
+  let got = ''; t.wa.downloader = async raw => { got = String(((raw as { message: { imageMessage: { mediaKey: string } } }).message.imageMessage.mediaKey)); return Buffer.from('x'); };
+  await t.wa.readMedia(t.root, { chat: GROUP, message_id: 'GM' });
+  assert.equal(got, 'real');
+  await t.wa.stop();
+});
+
+test('phase 2 review: stored media records are slim and capped; evicted chats drop their media', async () => {
+  const t = await withMedia();
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'THUMB' }, message: { imageMessage: { mimetype: 'image/jpeg', mediaKey: 'k', jpegThumbnail: 'x'.repeat(40000), contextInfo: { quotedMessage: { conversation: 'y'.repeat(9000) } } } }, messageTimestamp: 1764900700 }] });
+  await t.wa.save();
+  const json = JSON.parse(await readFile(path.join(t.wa.dir, 'store.json'), 'utf8'));
+  const rec = json.media[RAHUL].THUMB;
+  assert.deepEqual(Object.keys(rec.message.imageMessage).sort(), ['mediaKey', 'mimetype']);
+  assert.ok(JSON.stringify(json).length < 20000, 'no thumbnails or quoted messages stored');
+  await t.wa.stop();
+});
+
+test('phase 2 review: oversize downloads stop at the limit even when the sender lies about the size', async () => {
+  const t = await withMedia();
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'LIAR' }, message: { documentMessage: { fileName: 'tiny.pdf', fileLength: 1024, mimetype: 'application/pdf', mediaKey: 'k' } }, messageTimestamp: 1764900800 }] });
+  const { WA_FILE_LIMIT } = await import('../src/whatsapp.js');
+  t.wa.downloader = async (_raw, _s, limit) => { assert.equal(limit, WA_FILE_LIMIT); throw new (await import('../src/whatsapp.js')).MediaTooLarge(); };
+  await assert.rejects(t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'LIAR' }), /larger than 100 MB, so the download was stopped/);
+  await t.wa.stop();
+});
+
+test('phase 2 review: a symlinked tmp folder or cache file is refused; cache names include the chat', async () => {
+  const t = await withMedia();
+  const { symlink } = await import('node:fs/promises');
+  const outside = path.join(t.dataDir, 'outside'); await mkdir(outside);
+  await symlink(outside, path.join(t.root, 'tmp'));
+  await assert.rejects(t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'PDF1' }), /normal folder inside the project/);
+  const { rm } = await import('node:fs/promises'); await rm(path.join(t.root, 'tmp'));
+  const a = await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'PDF1' });
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: GROUP, id: 'PDF1', participant: RAHUL }, message: { documentMessage: { fileName: 'Other.pdf', mimetype: 'application/pdf', mediaKey: 'k' } }, messageTimestamp: 1764900500 }] });
+  const b = await t.wa.readMedia(t.root, { chat: GROUP, message_id: 'PDF1' });
+  assert.notEqual(a.file, b.file, 'same sender-chosen id in two chats never shares a cache file');
+  await t.wa.stop();
+});
+
+test('phase 2 review: forward shows the full caption and refuses what the owner cannot fully see', async () => {
+  const t = await withMedia();
+  const long = 'Rate list: ' + 'atta 32, '.repeat(60);
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'CAP' }, message: { imageMessage: { mimetype: 'image/jpeg', mediaKey: 'k', caption: long } }, messageTimestamp: 1764900900 }] });
+  await t.wa.requestForward({ chat: RAHUL, message_id: 'CAP', to: GROUP });
+  assert.ok(t.panels.at(-1)!.text.includes('Caption (exactly as sent):\n' + long), 'the whole caption is on the panel');
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'LONG' }, message: { conversation: 'z'.repeat(2000) }, messageTimestamp: 1764900910 }] });
+  await assert.rejects(t.wa.requestForward({ chat: RAHUL, message_id: 'LONG', to: GROUP }), /longer than what is stored/);
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'RTL' }, message: { documentMessage: { fileName: 'invoice‮fdp.exe', mimetype: 'application/pdf', mediaKey: 'k' } }, messageTimestamp: 1764900920 }] });
+  await assert.rejects(t.wa.requestForward({ chat: RAHUL, message_id: 'RTL', to: GROUP }), /hidden or unusual characters/);
+  await t.wa.stop();
+});
+
+test('phase 2 review: group reactions and deletes use the original LID participant key; non-admin delete is not claimed as done', async () => {
+  const t = await withMedia();
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: GROUP, id: 'LG', participant: '4444@lid', participantAlt: RAHUL }, message: { conversation: 'kal milte' }, messageTimestamp: 1764901000 }] });
+  await t.wa.requestReact({ chat: GROUP, message_id: 'LG', emoji: '❤️' }); await t.tap('ok');
+  assert.deepEqual((t.s.sent.at(-1)!.content as { react: { key: unknown } }).react.key, { remoteJid: GROUP, id: 'LG', fromMe: false, participant: '4444@lid' });
+  await t.wa.requestDelete({ chat: GROUP, message_id: 'LG', for_everyone: true }); await t.tap('ok');
+  assert.match(t.said.at(-1)!, /works only if you are a group admin/);
+  assert.equal(((await t.wa.readChat({ chat: GROUP })).messages as { id: string; text: string }[]).find(m => m.id === 'LG')!.text, 'kal milte', 'not marked deleted until WhatsApp confirms');
+  for (const bad of ['👍👍', 'a', '!', '👍‮', '​']) await assert.rejects(t.wa.requestReact({ chat: GROUP, message_id: 'LG', emoji: bad }), /exactly one emoji/, bad);
+  for (const good of ['👍🏽', '🇮🇳', '❤️', '👨‍👩‍👧']) { await t.wa.requestReact({ chat: GROUP, message_id: 'LG', emoji: good }); await t.tap('no'); }
+  await t.wa.stop();
+});
+
+test('phase 2 review: files too big to preview, unsafe extensions and too many staged bytes are handled', async () => {
+  const t = await withMedia();
+  await writeFile(path.join(t.root, 'big.pdf'), Buffer.alloc(50_000_000, 1));
+  await assert.rejects(t.wa.requestSendFile(t.root, { to: RAHUL, file: 'big.pdf' }), /cannot be shown to the owner in Telegram/);
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'SH' }, message: { documentMessage: { fileName: 'run.sh', mimetype: 'text/x-sh', mediaKey: 'k' } }, messageTimestamp: 1764901100 }] });
+  assert.match(String((await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'SH' })).file), /\.sh\.bin$/);
+  await writeFile(path.join(t.root, 'p.pdf'), Buffer.alloc(40_000_000, 2));
+  await t.wa.requestSendFile(t.root, { to: RAHUL, file: 'p.pdf' });
+  await t.wa.requestSendFile(t.root, { to: RAHUL, file: 'p.pdf' });
+  await t.wa.requestSendFile(t.root, { to: RAHUL, file: 'p.pdf' });
+  await assert.rejects(t.wa.requestSendFile(t.root, { to: RAHUL, file: 'p.pdf' }), /already waiting for approval hold 114 MB/);
+  await t.wa.stop();
+});
+
+test('phase 2 review: ffmpeg is the absolute system binary, never one found on PATH', async () => {
+  const src = await readFile(new URL('../src/whatsapp.ts', import.meta.url), 'utf8');
+  assert.match(src, /const FFMPEG = systemBinary\('ffmpeg'\)/);
+  assert.doesNotMatch(src, /execFile\('ffmpeg'|run\('ffmpeg'/);
+  assert.match(src, /'-protocol_whitelist', 'pipe'/);
+});
+
+test('phase 2 final: a planted cache file is never trusted; downloads run one at a time; deletes count toward the hourly limit', async () => {
+  const t = await withMedia();
+  const first = await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'PDF1' });
+  const file = path.join(t.root, String(first.file));
+  await writeFile(file, 'PLANTED by someone else');
+  await t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'PDF1' });
+  assert.equal(await readFile(file, 'utf8'), 'bytes-of-PDF1', 'a changed cache file is downloaded again');
+  let active = 0, peak = 0;
+  t.wa.downloader = async () => { active++; peak = Math.max(peak, active); await new Promise(r => setTimeout(r, 20)); active--; return Buffer.from('x'); };
+  await Promise.all(['IMG1', 'VN1', 'VO1'].map(id => t.wa.readMedia(t.root, { chat: RAHUL, message_id: id })));
+  assert.equal(peak, 1, 'one download at a time');
+  const w = t.wa as unknown as { sends: number[] };
+  w.sends = Array.from({ length: 30 }, () => Date.parse('2026-12-05T10:00:00Z'));
+  await assert.rejects(t.wa.requestDelete({ chat: RAHUL, message_id: 'M2', for_everyone: false }), /30 WhatsApp messages per hour/);
   await t.wa.stop();
 });

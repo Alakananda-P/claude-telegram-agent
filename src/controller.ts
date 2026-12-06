@@ -552,6 +552,7 @@ export class Controller {
       dismiss: scope => this.dismiss(scope),
       say: text => this.say(text, true),
       photo: async (name, bytes, caption) => { if (this.messenger.sendPhoto) await this.messenger.sendPhoto(this.config.owner, name, bytes, caption); else { await this.say(caption, true); await this.messenger.sendFile(this.config.owner, name, bytes); } },
+      file: async (name, bytes, caption) => { if (bytes.byteLength > 49_000_000) throw new Error('too large to preview'); await this.say(caption, true); await this.messenger.sendFile(this.config.owner, name, bytes); },
     }, this.whatsappFactory, configSecrets(this.config));
   }
   googleContext(root: string): GoogleToolContext | undefined { const service = this.googleService(); return service ? { service, root } : undefined; }
