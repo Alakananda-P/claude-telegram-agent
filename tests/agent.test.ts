@@ -49,8 +49,20 @@ test('ordinary assistant progress is emitted while raw reasoning and subagent te
   const events: AgentEvent[] = [];
   const assistant = { type: 'assistant', uuid: 'msg-1', session_id: 'session-1', parent_tool_use_id: null, message: { id: 'msg-1', model: config.model, content: [{ type: 'thinking', thinking: 'PRIVATE REASONING' }, { type: 'text', text: 'I found the totals; checking the dates next.' }, { type: 'tool_use', name: 'Read', id: 'tool-1', input: {} }] } };
   await new ClaudeRunner(config, factory([init, assistant, assistant, { ...assistant, parent_tool_use_id: 'subagent' }, result])).run({ prompt: 'Check bills', cwd: '/work' }, e => { events.push(e); }, new AbortController());
-  assert.equal(events.filter(e => e.type === 'commentary').length, 1);
+  // Text written next to a tool call was said before the tool answered: saved as interim, never a Telegram bubble.
+  assert.equal(events.filter(e => e.type === 'commentary').length, 0);
+  assert.equal(events.filter(e => e.type === 'interim').length, 1);
   assert.ok(JSON.stringify(events).includes('checking the dates')); assert.ok(!JSON.stringify(events).includes('PRIVATE REASONING'));
+});
+
+test('text without a tool call is still published; text before a tool never is (no "it failed" then "it worked")', async () => {
+  const events: AgentEvent[] = [];
+  const before = { type: 'assistant', uuid: 'a1', session_id: 'session-1', parent_tool_use_id: null, message: { id: 'a1', model: config.model, content: [{ type: 'text', text: 'The status tool is not available right now.' }, { type: 'tool_use', name: 'mcp__workspace__wa_status', id: 't1', input: {} }] } };
+  const after = { type: 'assistant', uuid: 'a2', session_id: 'session-1', parent_tool_use_id: null, message: { id: 'a2', model: config.model, content: [{ type: 'text', text: 'WhatsApp is connected.' }] } };
+  await new ClaudeRunner(config, factory([init, before, after, { ...result, result: 'WhatsApp is connected.' }])).run({ prompt: 'status', cwd: '/work' }, e => { events.push(e); }, new AbortController());
+  const sent = events.filter(e => e.type === 'commentary').map(e => (e as { text: string }).text);
+  assert.deepEqual(sent, ['WhatsApp is connected.']);
+  assert.ok(!sent.some(t => /not available/.test(t)));
 });
 const init = { type: 'system', subtype: 'init', model: 'claude-opus-5-5', permissionMode: 'auto', effort: 'high', fast_mode_state: 'on',
   session_id: 'session-1', uuid: 'uuid-1', apiKeySource: 'env', claude_code_version: '2.1.314', cwd: '/work',
@@ -605,4 +617,48 @@ test('failover notice says whose model failed over, why, and that it is per requ
   const chat = failoverNotice({ from: 'anthropic/claude-opus-5-5', to: 'gpt-6.2-sol', status: 500 });
   assert.match(chat, /^Perplexity returned HTTP 500, so one request from your chat model Claude Opus 5\.5 was answered by/);
   assert.match(failoverNotice({ from: 'anthropic/claude-opus-5-5', to: 'gpt-6.2-sol', status: 0 }), /^No Perplexity key is available.*Add a Perplexity key/);
+});
+
+test('streaming shape: text and its tool call arrive as separate assistant messages; the text is interim, the final text is sent once', async () => {
+  const events: AgentEvent[] = [];
+  const msg = (uuid: string, id: string, block: unknown) => ({ type: 'assistant', uuid, session_id: 'session-1', parent_tool_use_id: null, message: { id, model: config.model, stop_reason: null, content: [block] } });
+  const stream = (id: string, stop: string) => [
+    { type: 'stream_event', session_id: 'session-1', parent_tool_use_id: null, event: { type: 'message_start', message: { id, model: config.model, usage: {} } } },
+    { type: 'stream_event', session_id: 'session-1', parent_tool_use_id: null, event: { type: 'message_delta', delta: { stop_reason: stop }, usage: {} } },
+  ];
+  const [startA, endA] = stream('A', 'tool_use'), [startB, endB] = stream('B', 'end_turn');
+  await new ClaudeRunner(config, factory([init,
+    startA, msg('u1', 'A', { type: 'text', text: 'The status tool is not available right now.' }), msg('u2', 'A', { type: 'tool_use', name: 'mcp__workspace__wa_status', id: 't1', input: {} }), endA,
+    startB, msg('u3', 'B', { type: 'text', text: 'WhatsApp is connected.' }), endB,
+    { ...result, result: 'WhatsApp is connected.' }])).run({ prompt: 'status', cwd: '/work' }, e => { events.push(e); }, new AbortController());
+  assert.deepEqual(events.filter(e => e.type === 'commentary').map(e => (e as { text: string }).text), ['WhatsApp is connected.']);
+  assert.deepEqual(events.filter(e => e.type === 'interim').map(e => (e as { text: string }).text), ['The status tool is not available right now.']);
+});
+
+test('streaming shape without stream events: the next API message or the result releases held text', async () => {
+  const events: AgentEvent[] = [];
+  const msg = (uuid: string, id: string, block: unknown) => ({ type: 'assistant', uuid, session_id: 'session-1', parent_tool_use_id: null, message: { id, model: config.model, stop_reason: null, content: [block] } });
+  await new ClaudeRunner(config, factory([init,
+    msg('u1', 'A', { type: 'text', text: 'Checking now.' }), msg('u2', 'A', { type: 'tool_use', name: 'Read', id: 't1', input: {} }),
+    msg('u3', 'B', { type: 'text', text: 'First part of the answer.' }), msg('u4', 'C', { type: 'text', text: 'Second part.' }),
+    { ...result, result: 'First part of the answer.\n\nSecond part.' }])).run({ prompt: 'x', cwd: '/work' }, e => { events.push(e); }, new AbortController());
+  assert.deepEqual(events.filter(e => e.type === 'commentary').map(e => (e as { text: string }).text), ['First part of the answer.', 'Second part.']);
+  assert.deepEqual(events.filter(e => e.type === 'interim').map(e => (e as { text: string }).text), ['Checking now.']);
+});
+
+test('held text survives an early stop as interim (saved, not sent); a subagent stream never releases main text', async () => {
+  const events: AgentEvent[] = [];
+  const msg = (uuid: string, id: string, block: unknown, parent: string | null = null) => ({ type: 'assistant', uuid, session_id: 'session-1', parent_tool_use_id: parent, message: { id, model: config.model, stop_reason: null, content: [block] } });
+  const sub = { type: 'stream_event', session_id: 'session-1', parent_tool_use_id: 'agent-1', event: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: {} } };
+  const make: QueryFactory = () => ({ async *[Symbol.asyncIterator]() {
+    yield init as SDKMessage;
+    yield { type: 'stream_event', session_id: 'session-1', parent_tool_use_id: null, event: { type: 'message_start', message: { id: 'A', model: config.model, usage: {} } } } as unknown as SDKMessage;
+    yield msg('u1', 'A', { type: 'text', text: 'Half-done guess.' }) as unknown as SDKMessage;
+    yield sub as unknown as SDKMessage;
+    assert.ok(!events.some(e => e.type === 'commentary' || e.type === 'interim'), 'a subagent stream did not release the main text');
+    throw new Error('stream broke');
+  }, close() {} });
+  await assert.rejects(new ClaudeRunner(config, make).run({ prompt: 'x', cwd: '/work' }, e => { events.push(e); }, new AbortController()));
+  assert.deepEqual(events.filter(e => e.type === 'interim').map(e => (e as { text: string }).text), ['Half-done guess.']);
+  assert.equal(events.filter(e => e.type === 'commentary').length, 0);
 });

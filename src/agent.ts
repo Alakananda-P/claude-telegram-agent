@@ -22,6 +22,8 @@ import { loadHelpers, sdkAgents, helperGuide, parseSpawnLine, resolveRun, helper
 export type AgentEvent = { type: 'session'; id: string } | { type: 'progress'; text: string }
   | { type: 'helpers'; count: number }
   | { type: 'commentary'; id: string; text: string } | { type: 'steered'; ids: string[] }
+  /** Text written in the same assistant message as a tool call: said before the tool answered, so it is kept in the saved chat but never sent as its own Telegram bubble. */
+  | { type: 'interim'; id: string; text: string }
   /** A bot status line for the owner, never part of Claude's answer (it must not count as the published answer). */
   | { type: 'notice'; text: string }
   /** A3: the owner's answer is out while the turn stays open (helpers/steers); the host may start file delivery. */
@@ -334,6 +336,22 @@ export class ClaudeRunner implements Runner {
     let stream: ReturnType<QueryFactory> | undefined;
     const published = new Set<string>();
     let lastPublished = '';
+    // Streaming delivers one assistant message per content block, so text and the tool call that follows it arrive
+    // separately (same message.id). Text is held until that API message shows whether a tool call follows:
+    // then it is interim (said before the tool answered, saved but not sent); otherwise it is sent as commentary.
+    const heldText = new Map<string, { uuid: string; text: string }[]>();
+    const toolMessages = new Set<string>();
+    const releaseText = async (only?: string) => {
+      for (const [messageId, texts] of [...heldText]) {
+        if (only !== undefined && messageId !== only) continue;
+        heldText.delete(messageId);
+        for (const t of texts) {
+          if (toolMessages.has(messageId)) await emit({ type: 'interim', id: t.uuid, text: t.text });
+          else { lastPublished = t.text; await emit({ type: 'commentary', id: t.uuid, text: t.text }); }
+        }
+      }
+    };
+    let streamingMessage: string | undefined;
     let initialized = false;
     let output: AgentResult | undefined;
     let apiError: AgentApiError | undefined;
@@ -402,8 +420,14 @@ export class ClaudeRunner implements Runner {
             const stepModel = selected.model !== cliModel && delta.message.model === cliModel ? selected.model : delta.message.model;
             const step = { id: delta.message.id, model: stepModel, usage: { ...delta.message.usage }, session: event.session_id };
             steps.set(key, step);
+            if (!event.parent_tool_use_id) streamingMessage = delta.message.id;
             await emit({ type: 'step', ...step, complete: false });
           } else if (delta.type === 'message_delta') {
+            if (!event.parent_tool_use_id && streamingMessage) {
+              // The API message is complete: a tool_use stop makes its held text interim; any other stop sends it.
+              if (delta.delta.stop_reason === 'tool_use') toolMessages.add(streamingMessage);
+              await releaseText(streamingMessage);
+            }
             const step = steps.get(key);
             if (step) {
               Object.assign(step.usage, delta.usage);
@@ -413,7 +437,7 @@ export class ClaudeRunner implements Runner {
           else if (delta.type === 'content_block_start' && delta.content_block.type === 'thinking') {
             await emit({ type: 'progress', text: 'Thinking…' });
           }
-          else if (delta.type === 'content_block_start' && delta.content_block.type === 'tool_use') await emit({ type: 'effect', tool: delta.content_block.name });
+          else if (delta.type === 'content_block_start' && delta.content_block.type === 'tool_use') { if (!event.parent_tool_use_id && streamingMessage) toolMessages.add(streamingMessage); await emit({ type: 'effect', tool: delta.content_block.name }); }
           else if (delta.type === 'content_block_start' && delta.content_block.type === 'text') await emit({ type: 'effect' });
           // Deliberately never forward raw thinking blocks or reasoning deltas.
         }
@@ -443,19 +467,29 @@ export class ClaudeRunner implements Runner {
           if (event.message.model && event.message.model !== cliModel) {
             throw new AgentError('Claude main-agent model changed unexpectedly; job stopped rather than accepting a fallback.');
           }
+          const messageId = event.message.id;
+          // A new API message means every earlier one is complete: send (or keep as interim) its held text.
+          for (const earlier of [...heldText.keys()]) if (earlier !== messageId) await releaseText(earlier);
+          if (event.message.content.some(b => b.type === 'tool_use')) toolMessages.add(messageId);
           for (const block of event.message.content) {
             if (block.type === 'tool_use') await emit({ type: 'effect', tool: block.name });
             else if (block.type === 'text' && substantive(block.text)) await emit({ type: 'effect' });
             if (block.type === 'text' && substantive(block.text)) {
-              const id = event.message.id + ':' + block.text;
-              if (!published.has(id)) { published.add(id); lastPublished = block.text; await emit({ type: 'commentary', id: event.uuid, text: block.text }); }
+              const id = messageId + ':' + block.text;
+              if (!published.has(id)) {
+                published.add(id);
+                if (toolMessages.has(messageId)) await emit({ type: 'interim', id: event.uuid, text: block.text });
+                else { const held = heldText.get(messageId) ?? []; held.push({ uuid: event.uuid, text: block.text }); heldText.set(messageId, held); }
+              }
             }
             if (block.type === 'tool_use') {
+              await releaseText(messageId);
               const labels: Record<string, string> = { Bash: 'Running code…', Read: 'Reading files…', Glob: 'Finding files…', Grep: 'Searching files…', Edit: 'Updating files…', Write: 'Creating files…', WebSearch: 'Searching the web…', WebFetch: 'Reading a page…' };
               await emit({ type: 'progress', text: labels[block.name] ?? 'Working…' });
             }
           }
         } else if (event.type === 'result') {
+          await releaseText();
           if (safetyError) throw safetyError;
           if (event.stop_reason === 'refusal') throw new AgentSafetyError();
           if (apiError) throw apiError;
@@ -521,6 +555,9 @@ export class ClaudeRunner implements Runner {
       if (kind) throw apiFailure(kind, '');
       throw error;
     } finally {
+      // A run that stopped early (error, abort) keeps any held text in the saved chat, but sends none of it:
+      // it was written before the work finished, so it may be wrong.
+      for (const [messageId, texts] of [...heldText]) { heldText.delete(messageId); for (const t of texts) await Promise.resolve(emit({ type: 'interim', id: t.uuid, text: t.text })).catch(() => {}); }
       abort.signal.removeEventListener('abort', cancelAttempt);
       attempt.abort();
       stream?.close();

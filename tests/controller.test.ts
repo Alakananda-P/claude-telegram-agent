@@ -1063,6 +1063,20 @@ test('B1: an API pause records why, queues new messages and resumes when a key w
   await bot.automation.setPaused(true); await keys.success(keys.list()[0].id, 'check'); assert.equal(store.data.queuePaused, true, 'an owner pause is never lifted automatically');
 });
 
+test('pre-tool text (interim) is saved in the chat but never sent to Telegram; only the finished answer is', async () => {
+  const { bot, replies, config } = await setup({ async run(_r, emit) {
+    await emit({ type: 'session', id: 'interim-chat' });
+    await emit({ type: 'interim', id: 'i1', text: 'The WhatsApp tool is not available right now.' });
+    await emit({ type: 'commentary', id: 'c1', text: 'WhatsApp is connected: +91 92056 20096.' });
+    return { text: 'WhatsApp is connected: +91 92056 20096.', session: 'interim-chat', cumulativeCost: 0 };
+  } });
+  await bot.handle(message('status')); await bot.idle();
+  assert.ok(!replies.some(r => /not available right now/.test(r)), replies.join(' | '));
+  assert.equal(replies.filter(r => /WhatsApp is connected/.test(r)).length, 1, 'the answer is sent once');
+  const archive = await new ChatArchive(path.join(config.dataDir, 'bot/chats'), []).read('interim-chat');
+  assert.ok(archive.some(t => t.text === 'The WhatsApp tool is not available right now.'), 'interim text stays in the saved chat');
+});
+
 test('N-a: a scheduled run keeps its in-between commentary out of Telegram and sends only the final answer', async () => {
   const { bot, replies, store } = await setup({ async run(_r, emit) {
     await emit({ type: 'session', id: 'sched-chat' }); await emit({ type: 'commentary', id: 'c1', text: '2d done, starting 2e' });

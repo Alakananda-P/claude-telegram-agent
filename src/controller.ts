@@ -1579,6 +1579,11 @@ export class Controller {
               await this.say(text.length > 12000 ? text.slice(0, 12000) + '\n\nFull text is saved in this chat history.' : text, true);
             }
           }
+        } else if (event.type === 'interim') {
+          // Pre-tool text stays in the saved chat only; the owner gets the final answer once the work is done.
+          const text = redact(event.text, configSecrets(this.config)).trim();
+          const key = event.id + ':' + text;
+          if (text && !published.has(key)) { published.add(key); await this.chats.append(archiveKey, { role: 'assistant', text }); }
         } else if (event.type === 'steered') {
           for (const record of task.steers ?? []) if (active.input.messages.some(m => m.id === record.id && m.answered)) record.status = 'answered';
           await this.store.save();
