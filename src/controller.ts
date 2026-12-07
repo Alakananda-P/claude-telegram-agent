@@ -569,6 +569,31 @@ export class Controller {
       say: text => this.say(text, true),
     });
   }
+  /** Owner-only /pc: connect (host side, token never reaches the model), status, disconnect. */
+  private async pcCommand(argument: string, messageId?: number): Promise<void> {
+    const pc = this.remotePc();
+    const [verb, ...rest] = argument.split(/\s+/).filter(Boolean);
+    if (verb === 'connect') {
+      // The line carries the secret token: remove it from the chat first (best effort).
+      if (messageId !== undefined) await this.messenger.remove(this.config.owner, messageId).catch(() => {});
+      const [url, sessionId, token] = rest;
+      if (!url || !sessionId || !token) { await this.say('Send the exact line printed by the PC agent: /pc connect <wss-url> <session-id> <token>'); return; }
+      try {
+        const c = await pc.connect(url, sessionId, token);
+        await this.panel(`🖥 PC connected: ${c.host} (${c.platform}).\nYour message with the token was deleted from this chat.\n\nAsk Myra things like "PC ka screenshot lo".`, [[button('PC status', 'pc'), button('Disconnect', 'pc disconnect')]], 'pc-status');
+      } catch (error) {
+        await this.say(`PC connect failed: ${error instanceof Error ? error.message : 'unknown error'}. Check that the PC agent and tunnel are running, then send the new line.`);
+      }
+      return;
+    }
+    if (verb === 'disconnect') { await pc.disconnect(true); await this.say('🖥 PC disconnected. The saved connection was cleared.'); return; }
+    const st = await pc.status();
+    const journal = st.connected ? await pc.journalSummary(5) : '';
+    await this.panel(st.connected
+      ? `🖥 PC: ${st.host} (${st.platform}) connected${st.reconnected ? ' (reconnected)' : ''}.\nPending approvals: ${st.pendingApprovals}\n\nRecent file changes:\n${journal}`
+      : `🖥 No PC connected.${st.savedSession ? ' The saved tunnel no longer answers (the PC agent probably restarted).' : ''}\n\nOn the PC run: node myra-pc-agent.mjs\nThen send the printed /pc connect line here.`,
+      st.connected ? [[button('Refresh', 'pc'), button('Disconnect', 'pc disconnect')]] : [[button('Refresh', 'pc')]], 'pc-status');
+  }
   googleContext(root: string): GoogleToolContext | undefined { const service = this.googleService(); return service ? { service, root } : undefined; }
   async pollAnswer(answer: PollAnswer): Promise<void> {
     if (!this.messenger.gameCall) return;
@@ -626,7 +651,7 @@ export class Controller {
       return;
     }
     const projectCallback = /^(pnew|ppage (?:active|archived|trashed) \d+|(?:pinfo|pedit|parchive|parchok|ptrash|ptrashok|prestore|ppurge) [a-zA-Z0-9][a-zA-Z0-9_-]{0,47}|pfiles [a-zA-Z0-9][a-zA-Z0-9_-]{0,47} \d+|ppurgeok [a-f0-9]{8})$/.test(data);
-    if (!/^(menu|help|status|stop|rename|new chat|fresh|model(?: [a-zA-Z0-9_./-]{1,64})?|efforts(?: (?:low|medium|high|xhigh|max))?|fast(?: (?:on|off))?|token count|cost|memory(?: (?:on|off|confirm-clear|clear))?|session(?: [a-zA-Z0-9_-]+)?|sessionpage \d+|history [a-zA-Z0-9_-]+ \d+|projects|project [a-zA-Z0-9_-]+|files|batch|process(?: [a-zA-Z0-9_-]+)?|discard [a-zA-Z0-9_-]+|queue(?: (?:pause|resume))?|task(?:cancel|first|retry|confirm) [a-zA-Z0-9_-]+|schedules|schedule(?:pause|resume|delete) [a-zA-Z0-9_-]+|trash|(?:delete|trashmove|restore|purge|purgeconfirm) [a-zA-Z0-9_-]+|backup(?: (?:export|files|daily|off))?|restorebackup confirm|health(?: retry)?|keys(?: retired)?|keyhistory [a-f0-9]{16} \d+|keyremove [a-f0-9]{16}|background(?: \d+)?|backgroundlog [a-f0-9]{16} \d+|backgroundcancel [a-f0-9]{16}|plan(?:ok|no) [a-f0-9]{8}|update(?:ok|no) [a-f0-9]{8}|deupdate(?:ok|no) [a-f0-9]{8}|upgrade(?:confirm|cancel) [a-f0-9]{8}|profile(?:ok|no) [a-f0-9]{8}|clock|games)$/.test(data) && !projectCallback) return;
+    if (!/^(menu|help|status|stop|rename|new chat|fresh|model(?: [a-zA-Z0-9_./-]{1,64})?|efforts(?: (?:low|medium|high|xhigh|max))?|fast(?: (?:on|off))?|token count|cost|memory(?: (?:on|off|confirm-clear|clear))?|session(?: [a-zA-Z0-9_-]+)?|sessionpage \d+|history [a-zA-Z0-9_-]+ \d+|projects|project [a-zA-Z0-9_-]+|files|batch|process(?: [a-zA-Z0-9_-]+)?|discard [a-zA-Z0-9_-]+|queue(?: (?:pause|resume))?|task(?:cancel|first|retry|confirm) [a-zA-Z0-9_-]+|schedules|schedule(?:pause|resume|delete) [a-zA-Z0-9_-]+|trash|(?:delete|trashmove|restore|purge|purgeconfirm) [a-zA-Z0-9_-]+|backup(?: (?:export|files|daily|off))?|restorebackup confirm|health(?: retry)?|keys(?: retired)?|keyhistory [a-f0-9]{16} \d+|keyremove [a-f0-9]{16}|background(?: \d+)?|backgroundlog [a-f0-9]{16} \d+|backgroundcancel [a-f0-9]{16}|plan(?:ok|no) [a-f0-9]{8}|update(?:ok|no) [a-f0-9]{8}|deupdate(?:ok|no) [a-f0-9]{8}|upgrade(?:confirm|cancel) [a-f0-9]{8}|profile(?:ok|no) [a-f0-9]{8}|clock|games|pc(?: disconnect)?)$/.test(data) && !projectCallback) return;
     await this.buttonPress.run({ editId: callback.message.message_id }, async () => { try {
       if (data === 'memory confirm-clear') await this.confirmMemoryClear();
       else {
@@ -651,7 +676,7 @@ export class Controller {
     if ((m = /^profile(?:ok|no) (\S+)$/.exec(data))) return 'profile-' + m[1];
     if ((m = WA_CALLBACK.exec(data))) return 'wa-' + m[2];
     // Remote PC panels (remote-pc.ts): rpcok/rpcno/rpcrev <16-hex token>, panel scope rpc-<first 8>.
-    if ((m = /^rpc(?:ok|no|rev) ([a-f0-9]{8})(?:[a-f0-9]{8})?$/.exec(data))) return 'rpc-' + m[1];
+    if ((m = /^rpc(?:ok|no|rev|revf) ([a-f0-9]{8})(?:[a-f0-9]{8})?$/.exec(data))) return 'rpc-' + m[1];
     // Render env panels (render-env.ts): renvapply/renvdeploy/renvno <16-hex token>, panel scope renv-<first 8>.
     if ((m = /^renv(?:apply|deploy|ok|no) ([a-f0-9]{8})(?:[a-f0-9]{8})?$/.exec(data))) return 'renv-' + m[1];
     if (/^plan(?:ok|no) /.test(data)) return 'plan-approval';
@@ -1976,6 +2001,7 @@ export class Controller {
       const [status, page] = argument.split(' ');
       await show(await projectUI.page((status || 'active') as ProjectTab, page ? Number(page) : 0)); return true;
     }
+    if (command === 'pc') { await this.pcCommand(argument, messageContext?.beforeMessageId); return true; }
     if (command === 'pnew') { await this.panel('Tell Claude what to build: “Create a project called Office Bills and build an invoice tracker.”\n\nFor an empty project, /project office-bills creates and opens that ID. Names and descriptions can be edited later.', [[button('Projects', 'projects')], ...BACK]); return true; }
     if (command === 'pinfo') { await show(await projectUI.detail(argument)); return true; }
     if (command === 'pfiles') { const [id, offset] = argument.split(' '); await show(await projectUI.files(id, Number(offset || 0))); return true; }

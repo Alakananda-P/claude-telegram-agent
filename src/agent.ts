@@ -11,6 +11,7 @@ import { MEMORY_TOOL_NAMES, memoryServer } from './memory-tools.js';
 import { NativeBackground } from './native-background.js';
 import { privatePreview } from './safety.js';
 import { whatsappInput } from './whatsapp.js';
+import { remotePcInput } from './remote-pc.js';
 import { GOOGLE_PROMPT } from './google-tools.js';
 import { WHATSAPP_PROMPT } from './whatsapp-tools.js';
 import { REMOTE_PC_PROMPT } from './remote-pc-tools.js';
@@ -257,6 +258,11 @@ export class ClaudeRunner implements Runner {
         if (whatsappInput(event.tool_input, this.config.dataDir)) {
           return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,
             permissionDecisionReason: 'The WhatsApp login and store folder is private to the host. Use the wa_* tools to read chats; never read, copy or move those files.' } };
+        }
+        // The saved Remote PC connection holds the agent token: whoever reads it can bypass the owner's approvals.
+        if (remotePcInput(event.tool_input, this.config.dataDir)) {
+          return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,
+            permissionDecisionReason: 'The Remote PC connection file is private to the host. Use the pc_* tools; never read, copy or move it.' } };
         }
         if (request.projects?.pending() && !projectToolAllowedDuringChange(event.tool_name)) {
           return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,

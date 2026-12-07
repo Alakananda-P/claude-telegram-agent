@@ -178,6 +178,7 @@ async function main(): Promise<void> {
       { command: 'cost', description: 'Lifetime estimated Claude cost' },
       { command: 'status', description: 'Current task and execution limits' },
       { command: 'stop', description: 'Stop current task' },
+      { command: 'pc', description: 'Remote PC status / connect / disconnect' },
       { command: 'plan', description: 'Plan a task first, approve before changes' },
       { command: 'update', description: 'Update the bot to the newest main' },
       { command: 'de_update', description: 'Roll back the last update' },
