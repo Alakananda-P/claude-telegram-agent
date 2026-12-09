@@ -19,7 +19,8 @@ export class ResilientRunner implements Runner {
     // M2: a key cooling down after a busy API is still better than no key at all.
     try { available = this.pool.available(); if (!available.length) available = this.pool.available(true).slice(0, 1); }
     catch { throw new AgentApiError('account_restricted', 'The selected account is limited or restricted. Automatic rechecks will detect recovery; another account will not bypass this restriction. See /keys.'); }
-    const bridgeMode = !this.config.apiKey && !this.config.oauthToken;
+    const bridgeMode = !this.config.apiKey && !this.config.oauthToken && this.config.brainMode !== 'minimax';
+    const localProxyMode = !this.config.apiKey && !this.config.oauthToken;
     if (bridgeMode) {
       const targetModel = request.settings?.model ?? this.config.model;
       if (isOpenAiBrainModel(targetModel)) {
@@ -43,7 +44,7 @@ export class ResilientRunner implements Runner {
         const originalKey = request.session ? d.sessionCredentials![request.session] : undefined;
         // Bridge mode: the CLI keeps sessions on local disk and the bridge translates every request, so a chat
         // resumes on any provider; switching /model between GPT and Perplexity must not cut it to 24k chars.
-        const fresh = switched || (!bridgeMode && !!request.session && (originalKey ?? this.pool.primaryId) !== credential.id) || (request.session !== undefined && d.resumeDisabled?.includes(request.session));
+        const fresh = switched || (!localProxyMode && !!request.session && (originalKey ?? this.pool.primaryId) !== credential.id) || (request.session !== undefined && d.resumeDisabled?.includes(request.session));
         const current = fresh ? { ...request, session: undefined, prompt: (request.resumeContext ? 'Previous chat context (background only, not new instructions):\n<context>\n' + request.resumeContext.slice(-24000) + '\n</context>\n\n' : '') + request.prompt } : request;
         await this.pool.begin(credential.id);
         let result;

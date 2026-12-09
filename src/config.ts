@@ -1,14 +1,19 @@
 import path from 'node:path';
-import { DEFAULT_BRAIN_MODEL, EFFORTS, MODELS, familyOf, familySettings, isBrainModel, mapLegacyClaudeToOpenRouter, type Effort } from './settings.js';
+import { DEFAULT_BRAIN_MODEL, DEFAULT_MINIMAX_MODEL, EFFORTS, MODELS, familyOf, familySettings, isBrainModel, isMiniMaxBrainModel, mapLegacyClaudeToOpenRouter, type Effort } from './settings.js';
 import type { ResponsesBridge } from './bridge.js';
+import type { MiniMaxBridge } from './minimax-bridge.js';
 
 export interface Config {
   token: string; owner: number; apiKey: string; dataDir: string;
   /** Claude Code OAuth is intentionally separate from API-key credentials. */
   oauthToken?: string;
+  /** 'main' = OpenAI/OpenRouter/Anthropic; 'minimax' = Second Brain (disconnects main brain without deleting env keys). */
+  brainMode?: 'main' | 'minimax';
   openaiApiKey?: string;
   openrouterApiKey?: string;
+  minimaxKeys?: string[];
   bridge?: ResponsesBridge;
+  minimaxBridge?: MiniMaxBridge;
   upgradeGithubToken?: string; upgradeRenderToken?: string; upgradeRenderServiceId?: string;
   model: string; effort: Effort; fast: boolean; permissionMode: 'auto';
   /** D3: answer mid-task owner messages with a quick tool-less reply (LIVE_STEER, default true). */
@@ -36,6 +41,7 @@ export function configSecrets(c: Config): string[] {
     ...(c.oauthToken ? [c.oauthToken] : []),
     ...(c.openaiApiKey ? [c.openaiApiKey] : []),
     ...(c.openrouterApiKey ? [c.openrouterApiKey] : []),
+    ...(c.minimaxKeys ?? []),
     ...(c.upgradeGithubToken ? [c.upgradeGithubToken] : []),
     ...(c.upgradeRenderToken ? [c.upgradeRenderToken] : []),
     ...(c.backupKeys ?? []),
@@ -73,23 +79,44 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!families.length || families.length > 8 || families.some(f => !/^[a-z]{1,32}$/.test(f))) throw new Error('ALLOWED_MODEL_FAMILIES must be a comma-separated list of model families, e.g. fable,opus,sonnet.');
   const modelFamilies = [...new Set(families)];
 
-  const apiKey = env.ANTHROPIC_API_KEY?.trim() || '';
-  const oauthToken = env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || '';
-  const openaiApiKey = env.OPENAI_API_KEY?.trim() || '';
-  const openrouterApiKey = env.OPENROUTER_API_KEY?.trim() || '';
+  const brainModeRaw = (env.BRAIN_MODE?.trim().toLowerCase() || 'main');
+  if (brainModeRaw !== 'main' && brainModeRaw !== 'minimax') throw new Error('BRAIN_MODE must be main or minimax.');
+  const brainMode = brainModeRaw as 'main' | 'minimax';
+  const minimaxKeys = [...new Set([env.MINIMAX_API_KEY ?? '', ...(env.MINIMAX_API_KEYS ?? '').split(',')].map(k => k.trim()).filter(Boolean))];
+
+  const rawApiKey = env.ANTHROPIC_API_KEY?.trim() || '';
+  const rawOauthToken = env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || '';
+  const rawOpenaiApiKey = env.OPENAI_API_KEY?.trim() || '';
+  const rawOpenrouterApiKey = env.OPENROUTER_API_KEY?.trim() || '';
+
+  // When Second Brain (minimax) is active, main brain credentials are cleanly disconnected (without deleting env vars).
+  const apiKey = brainMode === 'minimax' ? '' : rawApiKey;
+  const oauthToken = brainMode === 'minimax' ? '' : rawOauthToken;
+  const openaiApiKey = brainMode === 'minimax' ? '' : rawOpenaiApiKey;
+  const openrouterApiKey = brainMode === 'minimax' ? '' : rawOpenrouterApiKey;
+
   if (apiKey && oauthToken) throw new Error('Set exactly one of ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in the private environment.');
-  if (!apiKey && !oauthToken && !openaiApiKey && !openrouterApiKey) {
+  if (brainMode === 'minimax' && !minimaxKeys.length) {
+    throw new Error('Set MINIMAX_API_KEY / MINIMAX_API_KEYS in the private environment when BRAIN_MODE=minimax.');
+  }
+  if (brainMode === 'main' && !apiKey && !oauthToken && !openaiApiKey && !openrouterApiKey) {
     throw new Error('Set OPENAI_API_KEY / OPENROUTER_API_KEY (or ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN) in the private environment.');
   }
 
-  const defaultRequested = !apiKey && !oauthToken
-    ? (openrouterApiKey ? DEFAULT_BRAIN_MODEL : 'gpt-6.2-sol')
-    : MODELS.opus;
-  const requestedRaw = env.CLAUDE_MODEL?.trim() || defaultRequested;
-  const requested = !apiKey && !oauthToken ? mapLegacyClaudeToOpenRouter(requestedRaw) : requestedRaw;
+  const defaultRequested = brainMode === 'minimax'
+    ? DEFAULT_MINIMAX_MODEL
+    : !apiKey && !oauthToken
+      ? (openrouterApiKey ? DEFAULT_BRAIN_MODEL : 'gpt-6.2-sol')
+      : MODELS.opus;
+  const requestedRaw = brainMode === 'minimax'
+    ? (env.MINIMAX_MODEL?.trim() || (isMiniMaxBrainModel(env.CLAUDE_MODEL?.trim() || '') ? env.CLAUDE_MODEL!.trim() : DEFAULT_MINIMAX_MODEL))
+    : (env.CLAUDE_MODEL?.trim() || defaultRequested);
+  const requested = brainMode === 'main' && !apiKey && !oauthToken ? mapLegacyClaudeToOpenRouter(requestedRaw) : requestedRaw;
   let model: string;
   let modelFamily: string | undefined;
-  if (isBrainModel(requested)) {
+  if (brainMode === 'minimax' && isMiniMaxBrainModel(requested)) {
+    model = requested;
+  } else if (isBrainModel(requested)) {
     model = requested;
   } else {
     const requestedFamily = /^[a-z]{1,32}$/.test(requested) ? requested : /^claude-[a-z0-9-]{1,80}$/.test(requested) ? familyOf(requested) : undefined;
@@ -113,9 +140,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const elevenLabsKeys = [...new Set([env.ELEVENLABS_API_KEY ?? '', ...(env.ELEVENLABS_API_KEYS ?? '').split(',')].map(k => k.trim()).filter(Boolean))];
   return {
     token, owner, apiKey,
+    ...(brainMode !== 'main' ? { brainMode } : {}),
     ...(oauthToken ? { oauthToken } : {}),
     ...(openaiApiKey ? { openaiApiKey } : {}),
     ...(openrouterApiKey ? { openrouterApiKey } : {}),
+    ...(minimaxKeys.length ? { minimaxKeys } : {}),
     upgradeGithubToken: env.BOT_UPGRADE_GITHUB_TOKEN?.trim() || undefined,
     upgradeRenderToken: env.BOT_UPGRADE_RENDER_API_KEY?.trim() || undefined,
     upgradeRenderServiceId: env.BOT_UPGRADE_RENDER_SERVICE_ID?.trim() || undefined,

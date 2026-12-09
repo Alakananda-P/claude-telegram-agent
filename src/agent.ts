@@ -4,7 +4,7 @@ import { SteeringInput } from './steering.js';
 import { configSecrets, type Config } from './config.js';
 import { workspaceServer, AUTO_WORKSPACE_TOOL_NAMES, type WorkspaceContext } from './workspace-tools.js';
 import type { BridgeTarget } from './bridge.js';
-import { modelLabel, claudeSettings, cliModelFor, effectiveSettings, settingsLabel, type AgentSettings } from './settings.js';
+import { modelLabel, claudeSettings, cliModelFor, effectiveSettings, isMiniMaxBrainModel, settingsLabel, type AgentSettings } from './settings.js';
 import { SharedMemory } from './memory.js';
 import { SessionCatalog, SESSION_TOOL_NAMES, sessionServer } from './sessions.js';
 import { MEMORY_TOOL_NAMES, memoryServer } from './memory-tools.js';
@@ -17,7 +17,7 @@ import { WHATSAPP_PROMPT } from './whatsapp-tools.js';
 import { REMOTE_PC_PROMPT } from './remote-pc-tools.js';
 import { PROJECT_TOOL_NAMES, projectServer, projectToolAllowedDuringChange, type ProjectToolContext } from './project-tools.js';
 import { buildSkillPlugin, SKILL_PLUGIN_NAME, type SkillPlugin } from './skills.js';
-import { BRAIN_MODELS } from './settings.js';
+import { BRAIN_MODELS, MINIMAX_BRAIN_MODELS } from './settings.js';
 import { HELPER_MODEL_PREFIX } from './bridge.js';
 import { loadHelpers, sdkAgents, helperGuide, parseSpawnLine, resolveRun, helperMayUse, helperServer, HelperQueue, HELPER_TOOL_NAMES, type HelperRun } from './helpers.js';
 
@@ -114,6 +114,20 @@ export function agentEnvironment(config: Config): Record<string, string | undefi
 
 export function bridgeEnvironment(config: Config, targetModel: string, fast: boolean, effort: string, onFailover?: BridgeTarget['onFailover'], helpers?: BridgeTarget['helpers']): { env: Record<string, string | undefined>; release: () => void } {
   const base = agentEnvironment(config);
+  if (config.brainMode === 'minimax' && config.minimaxBridge) {
+    const reg = config.minimaxBridge.register({ targetModel, keys: config.minimaxKeys ?? [], ...(helpers ? { helpers } : {}) });
+    return {
+      env: {
+        ...base,
+        ANTHROPIC_BASE_URL: reg.url,
+        ANTHROPIC_API_KEY: reg.key,
+        CLAUDE_CODE_OAUTH_TOKEN: undefined,
+        NO_PROXY: '127.0.0.1,localhost',
+        no_proxy: '127.0.0.1,localhost',
+      },
+      release: reg.release,
+    };
+  }
   if (config.apiKey || config.oauthToken || !config.bridge) {
     return { env: base, release: () => {} };
   }
@@ -150,7 +164,10 @@ export class ClaudeRunner implements Runner {
   async run(request: AgentRequest, emit: (event: AgentEvent) => void | Promise<void>, abort: AbortController): Promise<AgentResult> {
     // Request settings were resolved by the controller (newest model, fast table, supported effort).
     // A non-Claude model id never reaches the SDK: it runs the configured default Claude model.
-    const selected = claudeSettings(request.settings ?? effectiveSettings(this.config), { model: this.config.model });
+    const rawSelected = request.settings ?? effectiveSettings(this.config);
+    const selected = this.config.brainMode === 'minimax' && isMiniMaxBrainModel(rawSelected.model)
+      ? rawSelected
+      : claudeSettings(rawSelected, { model: this.config.model });
     const cliModel = cliModelFor(selected.model);
     let failoverNoticed = false;
     // Helper library: re-read on every task, so new or edited helper files need no deploy.
@@ -160,8 +177,9 @@ export class ClaudeRunner implements Runner {
     const helperRuns = new Map<string, HelperRun>();
     const pendingRuns = new Map<string, HelperRun[]>();
     const helperQueue = new HelperQueue();
-    const helpersMcp = library.helpers.length ? await helperServer(library.helpers, helperQueue, BRAIN_MODELS.map(m => m.id)) : undefined;
-    const bridgeMode = !this.config.apiKey && !this.config.oauthToken && !!this.config.bridge;
+    const activeBrainList = this.config.brainMode === 'minimax' ? MINIMAX_BRAIN_MODELS : BRAIN_MODELS;
+    const helpersMcp = library.helpers.length ? await helperServer(library.helpers, helperQueue, activeBrainList.map(m => m.id)) : undefined;
+    const bridgeMode = !this.config.apiKey && !this.config.oauthToken && (!!this.config.bridge || !!this.config.minimaxBridge);
     const bridge = bridgeEnvironment(this.config, selected.model, selected.fast, selected.effort, info => {
       if (failoverNoticed) return;
       failoverNoticed = true;

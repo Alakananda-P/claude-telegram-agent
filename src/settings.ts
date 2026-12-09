@@ -5,7 +5,7 @@ export const MODELS = { fable: 'claude-fable-5-1', opus: 'claude-opus-5-5', sonn
 export interface BrainModelSpec {
   id: string;
   label: string;
-  provider: 'openai' | 'openrouter';
+  provider: 'openai' | 'openrouter' | 'minimax';
   cliModel: string;
   fast?: boolean;
   reasoningEffort?: boolean;
@@ -31,6 +31,14 @@ export const BRAIN_MODELS: readonly BrainModelSpec[] = Object.freeze([
 
 const BRAIN_MAP = new Map(BRAIN_MODELS.map(m => [m.id, m]));
 export const DEFAULT_BRAIN_MODEL = 'anthropic/claude-opus-5.5';
+
+/** Second Brain: MiniMax models (dispatched through MiniMaxBridge with rotating backup keys). */
+export const MINIMAX_BRAIN_MODELS: readonly BrainModelSpec[] = Object.freeze([
+  { id: 'MiniMax-M4', label: 'MiniMax M4', provider: 'minimax', cliModel: 'claude-opus-5-5', reasoningEffort: true },
+  { id: 'MiniMax-M3.1-Flash', label: 'MiniMax M3.1 Flash', provider: 'minimax', cliModel: 'claude-sonnet-5-5', fast: true, reasoningEffort: true },
+]);
+const MINIMAX_MAP = new Map(MINIMAX_BRAIN_MODELS.map(m => [m.id, m]));
+export const DEFAULT_MINIMAX_MODEL = 'MiniMax-M4';
 const LEGACY_CLAUDE_IDS = new Set(['claude-fable-5-1', 'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5']);
 
 /** Ids of the removed non-Claude models (Gemini, Gemma, Grok, MiniMax, GPT, DeepSeek, and old
@@ -47,17 +55,18 @@ export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type Effort = typeof EFFORTS[number];
 export interface AgentSettings { model: string; effort: Effort; fast: boolean; family?: string }
 export function isLegacyExternalModel(id: string): boolean { return LEGACY_EXTERNAL_MODELS.includes(id); }
-export function brainModelSpec(id: string): BrainModelSpec | undefined { return BRAIN_MAP.get(id); }
+export function brainModelSpec(id: string): BrainModelSpec | undefined { return BRAIN_MAP.get(id) ?? MINIMAX_MAP.get(id); }
 export function isBrainModel(id: string): boolean { return BRAIN_MAP.has(id); }
+export function isMiniMaxBrainModel(id: string): boolean { return MINIMAX_MAP.has(id); }
 export function isOpenAiBrainModel(id: string): boolean { return BRAIN_MAP.get(id)?.provider === 'openai'; }
-export function supportsFast(id: string): boolean { return BRAIN_MAP.get(id)?.fast === true || FAST_MODELS.includes(id); }
+export function supportsFast(id: string): boolean { return (BRAIN_MAP.get(id) ?? MINIMAX_MAP.get(id))?.fast === true || FAST_MODELS.includes(id); }
 export function supportsReasoningEffort(id: string): boolean {
-  const spec = BRAIN_MAP.get(id);
+  const spec = BRAIN_MAP.get(id) ?? MINIMAX_MAP.get(id);
   if (spec) return spec.reasoningEffort !== false;
   return !/deepseek-v4-pro/i.test(id);
 }
 export function cliModelFor(id: string): string {
-  return BRAIN_MAP.get(id)?.cliModel ?? (isClaudeModel(id) ? id : MODELS.opus);
+  return (BRAIN_MAP.get(id) ?? MINIMAX_MAP.get(id))?.cliModel ?? (isClaudeModel(id) ? id : MODELS.opus);
 }
 /** Maps bare legacy Claude IDs and old Perplexity model IDs to OpenRouter equivalents when Anthropic keys are absent. */
 export function mapLegacyClaudeToOpenRouter(id: string): string {
@@ -75,7 +84,7 @@ export function isClaudeModel(id: string): boolean { return /^claude-[a-z0-9-]{1
 /** Accepts stored settings, including legacy external ids (see LEGACY_EXTERNAL_MODELS) and curated brain models. */
 export function validSettings(value: unknown): value is AgentSettings {
   const s = value as AgentSettings | undefined;
-  return !!s && (LEGACY_CLAUDE_IDS.has(s.model) || BRAIN_MAP.has(s.model) || isLegacyExternalModel(s.model))
+  return !!s && (LEGACY_CLAUDE_IDS.has(s.model) || BRAIN_MAP.has(s.model) || MINIMAX_MAP.has(s.model) || isLegacyExternalModel(s.model))
     && EFFORTS.includes(s.effort) && typeof s.fast === 'boolean'
     && (s.family === undefined || (typeof s.family === 'string' && /^[a-z]{1,32}$/.test(s.family)));
 }
@@ -103,7 +112,7 @@ export function effectiveSettings(settings: AgentSettings, fastAllowed: (model: 
 }
 /** Readable label for a model id; legacy external ids stay verbatim. */
 export function modelLabel(model: string): string {
-  const spec = BRAIN_MAP.get(model);
+  const spec = BRAIN_MAP.get(model) ?? MINIMAX_MAP.get(model);
   if (spec) return spec.label;
   const m = /^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(model);
   return m ? m[1][0].toUpperCase() + m[1].slice(1) + ' ' + m[2] + (m[3] ? '.' + m[3] : '') : model;

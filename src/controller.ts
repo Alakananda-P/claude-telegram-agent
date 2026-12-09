@@ -12,7 +12,7 @@ import { apiFailureMessage, apiReason, apiRerunNote, apiToolsUsedMessage, planAp
 import type { CrashJournal, PreviousRun } from './crash-journal.js';
 import { StateStore, StateSaveError, noteMessageId } from './state.js';
 import { authorized, projectName, redact, privatePreview, safeFile, safeJson, sendableFile, secretPath, systemBinary, detectTokens, maskTokens, PathAccessError, type Message, type Callback } from './safety.js';
-import { BRAIN_MODELS, EFFORTS, claudeSettings, effectiveSettings, familyOf, familySettings, isBrainModel, mapLegacyClaudeToOpenRouter, modelLabel, settingsFamily, settingsLabel, supportsFast, type AgentSettings, type Effort } from './settings.js';
+import { BRAIN_MODELS, MINIMAX_BRAIN_MODELS, EFFORTS, claudeSettings, effectiveSettings, familyOf, familySettings, isBrainModel, isMiniMaxBrainModel, mapLegacyClaudeToOpenRouter, modelLabel, settingsFamily, settingsLabel, supportsFast, type AgentSettings, type Effort } from './settings.js';
 import { ModelCatalog, type CatalogModel } from './models.js';
 import { PriceBook } from './pricing.js';
 import { FINAL_DEPLOY_STATUSES, UpdateClient, UpdateError, type Deploy, type Http, type Updates } from './updater.js';
@@ -278,13 +278,18 @@ export class Controller {
 
   /** Model list; main.ts replaces it with one that fetches the Models API. */
   models: ModelCatalog;
-  /** True when running via OpenAI + OpenRouter bridge instead of direct Anthropic keys. */
+  /** True when running via Second Brain (MiniMax) or Main Bridge (OpenAI + OpenRouter). */
+  private get minimaxMode(): boolean { return this.config.brainMode === 'minimax'; }
   private get bridgeMode(): boolean { return !this.config.apiKey && !this.config.oauthToken; }
   /** The configured default model. */
   private get defaultModel(): { model: string; family?: string } { return { model: this.config.model, ...(this.config.modelFamily ? { family: this.config.modelFamily } : {}) }; }
   /** Owner settings; an old external model choice in state reads as the default model. */
   private get settings(): AgentSettings {
     const raw = this.store.data.settings ?? { ...this.defaultModel, effort: this.config.effort, fast: this.config.fast };
+    if (this.minimaxMode) {
+      if (isMiniMaxBrainModel(raw.model)) return { ...raw, family: undefined };
+      return { ...raw, model: this.config.model, family: undefined };
+    }
     if (this.bridgeMode) {
       const mapped = this.config.openrouterApiKey ? mapLegacyClaudeToOpenRouter(raw.model) : raw.model;
       if (isBrainModel(mapped)) return { ...raw, model: mapped, family: undefined };
@@ -329,6 +334,11 @@ export class Controller {
   /** The settings a task runs with: the newest model of the chosen family, fast only where the
    * fast price table lists it, and the nearest supported effort level. Never persisted. */
   private resolved(settings: AgentSettings): AgentSettings {
+    if (this.minimaxMode) {
+      const chosen = isMiniMaxBrainModel(settings.model) ? settings.model : this.config.model;
+      const { family: _family, ...rest } = settings;
+      return effectiveSettings({ ...rest, model: chosen }, m => supportsFast(m));
+    }
     if (this.bridgeMode || isBrainModel(settings.model)) {
       const target = isBrainModel(settings.model) ? settings.model : (this.config.openrouterApiKey ? mapLegacyClaudeToOpenRouter(settings.model) : this.config.model);
       const chosen = isBrainModel(target) ? target : this.config.model;
@@ -863,6 +873,12 @@ export class Controller {
   private async controls(command: string, page = 0): Promise<void> {
     const s = this.settings;
     if (command === 'model') {
+      if (this.minimaxMode) {
+        const activeId = this.resolved(s).model;
+        const choices = MINIMAX_BRAIN_MODELS.map(m => button((m.id === activeId ? '✓ ' : '') + m.label, 'model ' + m.id));
+        const rows: Buttons = []; for (let i = 0; i < choices.length; i += 2) rows.push(choices.slice(i, i + 2));
+        return this.panel(`Model (Second Brain · MiniMax)\n\nCurrent: ${settingsLabel(this.resolved(s))}\nRotating backup keys: ${(this.config.minimaxKeys ?? []).length} configured.`, [...rows, ...BACK]);
+      }
       if (this.bridgeMode) {
         const available = BRAIN_MODELS.filter(m => m.provider === 'openai' ? !!(this.config.openaiApiKey || this.config.openrouterApiKey) : !!this.config.openrouterApiKey);
         const activeId = this.resolved(s).model;
@@ -881,9 +897,11 @@ export class Controller {
       return this.panel(`Reasoning effort\n\nCurrent: ${effort}\nHigher effort can take longer and use more tokens.`, [choices.slice(0, 3), ...(choices.length > 3 ? [choices.slice(3)] : []), ...BACK]);
     }
     if (command === 'fast') {
-      const fastList = this.bridgeMode
-        ? BRAIN_MODELS.filter(m => supportsFast(m.id)).map(m => m.label).join(', ')
-        : ([...this.models.current().values()].filter(m => this.prices.fastPrice(m.id)).map(m => modelLabel(m.id)).join(', ') || 'none of the current models');
+      const fastList = this.minimaxMode
+        ? MINIMAX_BRAIN_MODELS.filter(m => supportsFast(m.id)).map(m => m.label).join(', ')
+        : this.bridgeMode
+          ? BRAIN_MODELS.filter(m => supportsFast(m.id)).map(m => m.label).join(', ')
+          : ([...this.models.current().values()].filter(m => this.prices.fastPrice(m.id)).map(m => modelLabel(m.id)).join(', ') || 'none of the current models');
       return this.panel(`Speed\n\n${settingsLabel(this.resolved(s))}\nFast preference: ${s.fast ? 'ON' : 'OFF'}\nFast mode applies to: ${fastList}; others use standard speed.`, [
         [button('⚡ Fast ON', 'fast on'), button('Standard', 'fast off')], ...BACK]);
     }
@@ -1015,7 +1033,15 @@ export class Controller {
       if (['model', 'efforts', 'effort', 'fast'].includes(command ?? '')) {
         let next = { ...this.settings };
         if (command === 'model') {
-          if (this.bridgeMode) {
+          if (this.minimaxMode) {
+            const q = argument.trim().toLowerCase();
+            const alias: Record<string, string> = { m4: 'MiniMax-M4', flash: 'MiniMax-M3.1-Flash', 'm3.1-flash': 'MiniMax-M3.1-Flash' };
+            const resolvedArg = (alias[q] ?? argument.trim()).toLowerCase();
+            const matched = MINIMAX_BRAIN_MODELS.find(m => m.id.toLowerCase() === resolvedArg || m.label.toLowerCase() === q);
+            if (!matched) return this.panel('Unknown Second Brain model. Choose MiniMax-M4 or MiniMax-M3.1-Flash from /model.');
+            const { family: _old, ...rest } = next;
+            next = { ...rest, model: matched.id };
+          } else if (this.bridgeMode) {
             const q = argument.trim().toLowerCase();
             const familyAlias: Record<string, string> = { opus: 'anthropic/claude-opus-5.5', sonnet: 'anthropic/claude-sonnet-5.5', fable: 'anthropic/claude-fable-5.2' };
             const resolvedArg = familyAlias[q] ?? q;

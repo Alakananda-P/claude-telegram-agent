@@ -32,7 +32,9 @@ export class HaikuTitles implements TitleGenerator {
     signal.addEventListener('abort', stop, { once: true });
     const timer = setTimeout(stop, 25000);
     let stream: ReturnType<QueryFactory> | undefined;
-    const bridge = bridgeEnvironment(config, config.openrouterApiKey ? 'anthropic/claude-haiku-5.5' : 'gpt-6-luna', false, 'low');
+    const bridge = config.brainMode === 'minimax'
+      ? bridgeEnvironment(config, 'MiniMax-M3.1-Flash', false, 'low')
+      : bridgeEnvironment(config, config.openrouterApiKey ? 'anthropic/claude-haiku-5.5' : 'gpt-6-luna', false, 'low');
     const steps = new Map<string, { id: string; model: string; usage: Record<string, unknown> }>();
     let title: string | null = null;
     let verified = false;

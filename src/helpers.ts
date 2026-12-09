@@ -1,7 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentDefinition } from '@anthropic-ai/claude-agent-sdk';
-import { BRAIN_MODELS, isBrainModel } from './settings.js';
+import { BRAIN_MODELS, MINIMAX_BRAIN_MODELS, isBrainModel, isMiniMaxBrainModel } from './settings.js';
 
 /**
  * Owner-designed sub-agent library (helpers). A helper is a markdown file with simple `key: value` frontmatter and a
@@ -78,11 +78,11 @@ export function parseHelper(text: string, fileName: string, origin: HelperDefini
 export function resolveHelperModel(value: string): string | undefined {
   const v = value.trim();
   if (!v || v === 'inherit') return undefined;
-  if (isBrainModel(v)) return v;
+  if (isBrainModel(v) || isMiniMaxBrainModel(v)) return v;
   const lower = v.toLowerCase();
-  const aliases: Record<string, string> = { opus: 'anthropic/claude-opus-5.5', sonnet: 'anthropic/claude-sonnet-5.5', fable: 'anthropic/claude-fable-5.2', haiku: 'anthropic/claude-haiku-5.5', 'claude-haiku-5-5': 'anthropic/claude-haiku-5.5', 'anthropic/claude-haiku-5-5': 'anthropic/claude-haiku-5.5', 'anthropic/claude-haiku-5.5': 'anthropic/claude-haiku-5.5', 'anthropic/claude-opus-5-5': 'anthropic/claude-opus-5.5', 'anthropic/claude-sonnet-5-5': 'anthropic/claude-sonnet-5.5', 'anthropic/claude-fable-5-2': 'anthropic/claude-fable-5.2', 'perplexity/deepseek-v4-pro-0813': 'deepseek/deepseek-v4-pro-0813', 'perplexity/glm-5.3-flash': 'z-ai/glm-5.3-flash', 'perplexity/kimi-k3': 'moonshotai/kimi-k3' };
+  const aliases: Record<string, string> = { opus: 'anthropic/claude-opus-5.5', sonnet: 'anthropic/claude-sonnet-5.5', fable: 'anthropic/claude-fable-5.2', haiku: 'anthropic/claude-haiku-5.5', 'claude-haiku-5-5': 'anthropic/claude-haiku-5.5', 'anthropic/claude-haiku-5-5': 'anthropic/claude-haiku-5.5', 'anthropic/claude-haiku-5.5': 'anthropic/claude-haiku-5.5', 'anthropic/claude-opus-5-5': 'anthropic/claude-opus-5.5', 'anthropic/claude-sonnet-5-5': 'anthropic/claude-sonnet-5.5', 'anthropic/claude-fable-5-2': 'anthropic/claude-fable-5.2', 'perplexity/deepseek-v4-pro-0813': 'deepseek/deepseek-v4-pro-0813', 'perplexity/glm-5.3-flash': 'z-ai/glm-5.3-flash', 'perplexity/kimi-k3': 'moonshotai/kimi-k3', 'minimax-m4': 'MiniMax-M4', 'm4': 'MiniMax-M4', 'minimax-m3.1-flash': 'MiniMax-M3.1-Flash' };
   if (aliases[lower]) return aliases[lower];
-  const hit = BRAIN_MODELS.find(m => m.id.toLowerCase().endsWith('/' + lower) || m.label.toLowerCase() === lower);
+  const hit = [...BRAIN_MODELS, ...MINIMAX_BRAIN_MODELS].find(m => m.id.toLowerCase().endsWith('/' + lower) || m.label.toLowerCase() === lower);
   return hit?.id;
 }
 

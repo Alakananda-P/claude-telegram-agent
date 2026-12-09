@@ -23,6 +23,7 @@ import { UpdateClient, updateConfig } from './updater.js';
 import { CrashJournal, type PreviousRun } from './crash-journal.js';
 import { upgradeSelfCheck, updateVerdict } from './upgrade-check.js';
 import { ResponsesBridge, routeLogWriter } from './bridge.js';
+import { MiniMaxBridge } from './minimax-bridge.js';
 
 /** W48-09: set once the data folder is known; process-level handlers append to it. */
 let journal: CrashJournal | undefined;
@@ -39,7 +40,13 @@ async function main(): Promise<void> {
     console.log(`Configuration valid: ${settingsLabel(config)}, auto; private owner configured. No network calls made.`);
     return;
   }
-  const bridge = !config.apiKey && !config.oauthToken ? new ResponsesBridge(fetch, routeLogWriter(path.join(config.dataDir, 'bot', 'bridge-routes.jsonl'))) : undefined;
+  const minimaxBridge = config.brainMode === 'minimax' ? new MiniMaxBridge() : undefined;
+  if (minimaxBridge) {
+    await mkdir(path.join(config.dataDir, 'bot'), { recursive: true, mode: 0o700 });
+    await minimaxBridge.start();
+    config.minimaxBridge = minimaxBridge;
+  }
+  const bridge = !minimaxBridge && !config.apiKey && !config.oauthToken ? new ResponsesBridge(fetch, routeLogWriter(path.join(config.dataDir, 'bot', 'bridge-routes.jsonl'))) : undefined;
   if (bridge) {
     await mkdir(path.join(config.dataDir, 'bot'), { recursive: true, mode: 0o700 });
     await bridge.start();
@@ -234,6 +241,7 @@ async function main(): Promise<void> {
     await controller.stop();
     await keys.stop();
     await bridge?.stop();
+    await minimaxBridge?.stop();
   }
 }
 
