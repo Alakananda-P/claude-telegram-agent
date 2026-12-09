@@ -80,7 +80,7 @@ export function resolveHelperModel(value: string): string | undefined {
   if (!v || v === 'inherit') return undefined;
   if (isBrainModel(v)) return v;
   const lower = v.toLowerCase();
-  const aliases: Record<string, string> = { opus: 'anthropic/claude-opus-5-5', sonnet: 'anthropic/claude-sonnet-5-5', fable: 'anthropic/claude-fable-5-2', haiku: 'anthropic/claude-haiku-5-5', 'claude-haiku-5-5': 'anthropic/claude-haiku-5-5', 'anthropic/claude-haiku-5-5': 'anthropic/claude-haiku-5-5' };
+  const aliases: Record<string, string> = { opus: 'anthropic/claude-opus-5.5', sonnet: 'anthropic/claude-sonnet-5.5', fable: 'anthropic/claude-fable-5.2', haiku: 'anthropic/claude-haiku-5.5', 'claude-haiku-5-5': 'anthropic/claude-haiku-5.5', 'anthropic/claude-haiku-5-5': 'anthropic/claude-haiku-5.5', 'anthropic/claude-haiku-5.5': 'anthropic/claude-haiku-5.5', 'anthropic/claude-opus-5-5': 'anthropic/claude-opus-5.5', 'anthropic/claude-sonnet-5-5': 'anthropic/claude-sonnet-5.5', 'anthropic/claude-fable-5-2': 'anthropic/claude-fable-5.2', 'perplexity/deepseek-v4-pro-0813': 'deepseek/deepseek-v4-pro-0813', 'perplexity/glm-5.3-flash': 'z-ai/glm-5.3-flash', 'perplexity/kimi-k3': 'moonshotai/kimi-k3' };
   if (aliases[lower]) return aliases[lower];
   const hit = BRAIN_MODELS.find(m => m.id.toLowerCase().endsWith('/' + lower) || m.label.toLowerCase() === lower);
   return hit?.id;
@@ -202,7 +202,7 @@ export async function helperServer(helpers: HelperDefinition[], queue: HelperQue
       async () => json({ helpers: helpers.map(h => ({ name: h.name, description: h.description, model: h.model ?? 'same as parent', effort: h.effort ?? 'parent', tools: h.tools ?? READ_ONLY_TOOLS, maxTurns: h.maxTurns ?? 'task limit', origin: h.origin })), models }),
       { alwaysLoad: true, annotations: { readOnlyHint: true, openWorldHint: false } }),
     tool('configure_helper', 'Choose the settings for the NEXT spawn of one library helper, then call the Agent tool with subagent_type=<name>. '
-      + 'model takes any /model id (e.g. gpt-6-luna, google/gemini-4-argon, perplexity/kimi-k3, anthropic/claude-sonnet-5-5) or opus|sonnet|fable|haiku. '
+      + 'model takes any /model id (e.g. gpt-6-luna, google/gemini-4-argon, moonshotai/kimi-k3, anthropic/claude-sonnet-5.5) or opus|sonnet|fable|haiku. '
       + 'tools replaces the helper\'s default tool list for this run (Agent is never allowed). maxTurns caps its tool calls. Omitted fields keep the file defaults. '
       + 'Call once per spawn; with several copies of one helper, call it once per copy.', {
         name: z.enum(names.length ? names as [string, ...string[]] : ['none']),

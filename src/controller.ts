@@ -12,7 +12,7 @@ import { apiFailureMessage, apiReason, apiRerunNote, apiToolsUsedMessage, planAp
 import type { CrashJournal, PreviousRun } from './crash-journal.js';
 import { StateStore, StateSaveError, noteMessageId } from './state.js';
 import { authorized, projectName, redact, privatePreview, safeFile, safeJson, sendableFile, secretPath, systemBinary, detectTokens, maskTokens, PathAccessError, type Message, type Callback } from './safety.js';
-import { BRAIN_MODELS, EFFORTS, claudeSettings, effectiveSettings, familyOf, familySettings, isBrainModel, mapLegacyClaudeToPerplexity, modelLabel, settingsFamily, settingsLabel, supportsFast, type AgentSettings, type Effort } from './settings.js';
+import { BRAIN_MODELS, EFFORTS, claudeSettings, effectiveSettings, familyOf, familySettings, isBrainModel, mapLegacyClaudeToOpenRouter, modelLabel, settingsFamily, settingsLabel, supportsFast, type AgentSettings, type Effort } from './settings.js';
 import { ModelCatalog, type CatalogModel } from './models.js';
 import { PriceBook } from './pricing.js';
 import { FINAL_DEPLOY_STATUSES, UpdateClient, UpdateError, type Deploy, type Http, type Updates } from './updater.js';
@@ -278,7 +278,7 @@ export class Controller {
 
   /** Model list; main.ts replaces it with one that fetches the Models API. */
   models: ModelCatalog;
-  /** True when running via OpenAI + Perplexity bridge instead of direct Anthropic keys. */
+  /** True when running via OpenAI + OpenRouter bridge instead of direct Anthropic keys. */
   private get bridgeMode(): boolean { return !this.config.apiKey && !this.config.oauthToken; }
   /** The configured default model. */
   private get defaultModel(): { model: string; family?: string } { return { model: this.config.model, ...(this.config.modelFamily ? { family: this.config.modelFamily } : {}) }; }
@@ -286,7 +286,7 @@ export class Controller {
   private get settings(): AgentSettings {
     const raw = this.store.data.settings ?? { ...this.defaultModel, effort: this.config.effort, fast: this.config.fast };
     if (this.bridgeMode) {
-      const mapped = this.config.perplexityApiKey ? mapLegacyClaudeToPerplexity(raw.model) : raw.model;
+      const mapped = this.config.openrouterApiKey ? mapLegacyClaudeToOpenRouter(raw.model) : raw.model;
       if (isBrainModel(mapped)) return { ...raw, model: mapped, family: undefined };
       return { ...raw, model: this.config.model, family: undefined };
     }
@@ -330,7 +330,7 @@ export class Controller {
    * fast price table lists it, and the nearest supported effort level. Never persisted. */
   private resolved(settings: AgentSettings): AgentSettings {
     if (this.bridgeMode || isBrainModel(settings.model)) {
-      const target = isBrainModel(settings.model) ? settings.model : (this.config.perplexityApiKey ? mapLegacyClaudeToPerplexity(settings.model) : this.config.model);
+      const target = isBrainModel(settings.model) ? settings.model : (this.config.openrouterApiKey ? mapLegacyClaudeToOpenRouter(settings.model) : this.config.model);
       const chosen = isBrainModel(target) ? target : this.config.model;
       const { family: _family, ...rest } = settings;
       return effectiveSettings({ ...rest, model: chosen }, m => supportsFast(m));
@@ -864,11 +864,11 @@ export class Controller {
     const s = this.settings;
     if (command === 'model') {
       if (this.bridgeMode) {
-        const available = BRAIN_MODELS.filter(m => m.provider === 'openai' ? !!(this.config.openaiApiKey || this.config.perplexityApiKey) : !!this.config.perplexityApiKey);
+        const available = BRAIN_MODELS.filter(m => m.provider === 'openai' ? !!(this.config.openaiApiKey || this.config.openrouterApiKey) : !!this.config.openrouterApiKey);
         const activeId = this.resolved(s).model;
         const choices = available.map(m => button((m.id === activeId ? '✓ ' : '') + m.label, 'model ' + m.id));
         const rows: Buttons = []; for (let i = 0; i < choices.length; i += 2) rows.push(choices.slice(i, i + 2));
-        return this.panel(`Model\n\nCurrent: ${settingsLabel(this.resolved(s))}\nChoose the model for your next task. OpenAI models try Direct OpenAI first, then Perplexity fallback.`, [...rows, ...BACK]);
+        return this.panel(`Model\n\nCurrent: ${settingsLabel(this.resolved(s))}\nChoose the model for your next task. OpenAI models try Direct OpenAI first, then OpenRouter fallback.`, [...rows, ...BACK]);
       }
       const current = this.models.current(); const family = settingsFamily(s);
       const choices = this.config.modelFamilies.filter(f => current.has(f)).map(f => button((f === family ? '✓ ' : '') + modelLabel(current.get(f)!.id), 'model ' + f));
@@ -1017,7 +1017,7 @@ export class Controller {
         if (command === 'model') {
           if (this.bridgeMode) {
             const q = argument.trim().toLowerCase();
-            const familyAlias: Record<string, string> = { opus: 'anthropic/claude-opus-5-5', sonnet: 'anthropic/claude-sonnet-5-5', fable: 'anthropic/claude-fable-5-2' };
+            const familyAlias: Record<string, string> = { opus: 'anthropic/claude-opus-5.5', sonnet: 'anthropic/claude-sonnet-5.5', fable: 'anthropic/claude-fable-5.2' };
             const resolvedArg = familyAlias[q] ?? q;
             const matched = BRAIN_MODELS.find(m =>
               m.id.toLowerCase() === resolvedArg
@@ -1025,8 +1025,8 @@ export class Controller {
               || m.label.toLowerCase() === q
             );
             if (!matched) return this.panel('Unknown model. Choose one from /model.');
-            if (matched.provider === 'perplexity' && !this.config.perplexityApiKey) return this.panel('Perplexity API key is not configured for this model.');
-            if (matched.provider === 'openai' && !this.config.openaiApiKey && !this.config.perplexityApiKey) return this.panel('Neither OpenAI nor Perplexity API key is configured for this model.');
+            if (matched.provider === 'openrouter' && !this.config.openrouterApiKey) return this.panel('OpenRouter API key is not configured for this model.');
+            if (matched.provider === 'openai' && !this.config.openaiApiKey && !this.config.openrouterApiKey) return this.panel('Neither OpenAI nor OpenRouter API key is configured for this model.');
             const { family: _old, ...rest } = next;
             next = { ...rest, model: matched.id };
           } else {

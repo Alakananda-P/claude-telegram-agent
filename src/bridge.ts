@@ -4,7 +4,7 @@ import http from 'node:http';
 import { redact } from './safety.js';
 import { isOpenAiBrainModel, supportsFast, supportsReasoningEffort } from './settings.js';
 
-export interface BridgeOutcome { provider: 'openai' | 'perplexity'; model: string; ok: boolean; status: number; costUsd?: number }
+export interface BridgeOutcome { provider: 'openai' | 'openrouter'; model: string; ok: boolean; status: number; costUsd?: number }
 /** One route-log line: the model id the CLI asked for and the upstream model that actually answered. */
 export interface BridgeRouteEntry extends BridgeOutcome { at: string; cliModel: string }
 
@@ -13,7 +13,7 @@ export interface BridgeTarget {
   fast: boolean;
   effort: string;
   openaiApiKey?: string;
-  perplexityApiKey?: string;
+  openrouterApiKey?: string;
   onOutcome?: (info: BridgeOutcome) => void;
   /** Called once per request when a Perplexity model is answered by the OpenAI failover model instead. */
   /** helper: the helper sub-agent whose request failed over (absent for the main chat). unreachable: no HTTP answer at all. */
@@ -46,16 +46,16 @@ export const SMALL_REQUEST_TOKENS = 1024;
 export const SMALL_REQUEST_HEADROOM = 512;
 
 interface UpstreamRoute {
-  provider: 'openai' | 'perplexity';
+  provider: 'openai' | 'openrouter';
   url: string;
   apiKey: string;
   model: string;
   isOpenAiFamily: boolean;
-  /** OpenAI stand-in for a Perplexity-only model; used only when Perplexity itself is down or out of credit. */
+  /** OpenAI stand-in for an OpenRouter-routed model; used only when OpenRouter itself is down or out of credit. */
   failover?: boolean;
 }
 
-/** OpenAI model that stands in for Perplexity-only models (Claude, Gemini, Kimi...) during a Perplexity outage. */
+/** OpenAI model that stands in for OpenRouter-routed models (Claude, Gemini, Kimi...) during an OpenRouter outage. */
 export const FAILOVER_MODEL = 'gpt-6.2-sol';
 
 /** Upstream answers that mean the provider (not the request) is failing: worth the OpenAI failover. A plain 400
@@ -266,14 +266,19 @@ export function buildResponsesRequest(
   };
   if (instructions) payload.instructions = instructions;
   if (tools.length) payload.tools = tools;
+  const isOrAnthropic = route.provider === 'openrouter' && /^anthropic\//i.test(route.model);
+  const rawForced = toolChoice === 'required' || (!!toolChoice && typeof toolChoice === 'object');
+  if (isOrAnthropic && rawForced) toolChoice = 'auto';
   if (toolChoice !== undefined && tools.length) payload.tool_choice = toolChoice;
   const forcedTool = toolChoice === 'required' || (!!toolChoice && typeof toolChoice === 'object');
-  const skipReasoning = thinkingDisabled || (forcedTool && !route.isOpenAiFamily);
+  const skipReasoning = isOrAnthropic ? false : (thinkingDisabled || (forcedTool && !route.isOpenAiFamily));
   if (supportsReasoningEffort(route.model) && small) {
     // Low effort on every small request: no reasoning parameter still lets Gemini/Kimi think past a 64-token cap.
     payload.reasoning = { effort: 'low' };
   } else if (supportsReasoningEffort(route.model) && !skipReasoning && reqEffort) {
     payload.reasoning = { effort: reqEffort };
+  } else if (isOrAnthropic && thinkingDisabled) {
+    payload.reasoning = { effort: 'low' };
   }
   if (target.fast && route.isOpenAiFamily && supportsFast(target.targetModel)) {
     payload.service_tier = 'fast';
@@ -332,7 +337,7 @@ export function parseOpenAiSearch(json: Record<string, unknown>): { hits: Search
     }
   }
   for (const item of output) {
-    if (item?.type !== 'web_search_call') continue;
+    if (item?.type !== 'web_search_call' && item?.type !== 'openrouter:web_search') continue;
     const sources = (item.action as { sources?: unknown } | undefined)?.sources;
     for (const src of Array.isArray(sources) ? sources as Record<string, unknown>[] : []) add(src?.url, src?.title);
   }
@@ -351,12 +356,19 @@ export function webSearchQuery(body: Record<string, unknown>): string {
   return '';
 }
 
-/** Perplexity Search API body for an Anthropic web_search tool (allowed/blocked domains map to search_domain_filter). */
-export function perplexitySearchBody(query: string, tool: Record<string, unknown> | undefined): Record<string, unknown> {
-  const allowed = Array.isArray(tool?.allowed_domains) ? (tool!.allowed_domains as unknown[]).filter((d): d is string => typeof d === 'string') : [];
-  const blocked = Array.isArray(tool?.blocked_domains) ? (tool!.blocked_domains as unknown[]).filter((d): d is string => typeof d === 'string') : [];
-  const filter = [...allowed, ...blocked.map(d => '-' + d)].slice(0, 200);
-  return { query, max_results: 10, ...(filter.length ? { search_domain_filter: filter } : {}) };
+/** OpenRouter Responses body for one web search using the :online plugin suffix. */
+export const OPENROUTER_SEARCH_MODEL = 'anthropic/claude-haiku-5.5:online';
+export function openRouterSearchBody(query: string, tool: Record<string, unknown> | undefined): Record<string, unknown> {
+  const allowed = Array.isArray(tool?.allowed_domains) ? (tool!.allowed_domains as unknown[]).filter((d): d is string => typeof d === 'string').slice(0, 100) : [];
+  const blocked = Array.isArray(tool?.blocked_domains) ? (tool!.blocked_domains as unknown[]).filter((d): d is string => typeof d === 'string').slice(0, 100) : [];
+  const filterNote = (allowed.length ? ' Prefer these domains: ' + allowed.join(', ') + '.' : '') + (blocked.length ? ' Never use or cite these domains: ' + blocked.join(', ') + '.' : '');
+  return {
+    model: OPENROUTER_SEARCH_MODEL,
+    max_output_tokens: 3000,
+    reasoning: { effort: 'low' },
+    instructions: 'Search the web once for the query and summarize the results briefly with their source URLs.' + filterNote,
+    input: query,
+  };
 }
 
 function anthropicErrorPayload(status: number, detail: string, secrets: string[] = []): { httpStatus: number; body: Record<string, unknown> } {
@@ -386,18 +398,18 @@ export function approxTokens(body: unknown): number { return Math.ceil(JSON.stri
 
 /** True when an upstream 400 means the context window overflowed. OpenAI says context_length_exceeded; Perplexity
  * only answers a bare "invalid request", so a large request (over 150k estimated tokens) is treated the same way. */
-export function isContextOverflow(status: number, detail: string, provider: 'openai' | 'perplexity', estimatedTokens: number): boolean {
+export function isContextOverflow(status: number, detail: string, provider: 'openai' | 'openrouter', estimatedTokens: number): boolean {
   if (status !== 400 && status !== 413) return false;
   if (/context_length_exceeded|context window|maximum context|too many tokens|prompt is too long/i.test(detail)) return true;
-  return provider === 'perplexity' && estimatedTokens > 150_000 && /invalid request/i.test(detail);
+  return provider === 'openrouter' && estimatedTokens > 150_000 && /invalid request/i.test(detail);
 }
 
 export function resolveRoutes(requestedCliModel: string, target: BridgeTarget): UpstreamRoute[] {
   const isInternalHaiku = /^claude-haiku-/i.test(requestedCliModel) && !/haiku/i.test(target.targetModel);
   if (isInternalHaiku) {
     const routes: UpstreamRoute[] = [];
-    if (target.perplexityApiKey) {
-      routes.push({ provider: 'perplexity', url: 'https://api.perplexity.ai/v1/responses', apiKey: target.perplexityApiKey, model: 'anthropic/claude-haiku-5-5', isOpenAiFamily: false });
+    if (target.openrouterApiKey) {
+      routes.push({ provider: 'openrouter', url: 'https://openrouter.ai/api/v1/responses', apiKey: target.openrouterApiKey, model: 'anthropic/claude-haiku-5.5', isOpenAiFamily: false });
     }
     if (target.openaiApiKey) {
       routes.push({ provider: 'openai', url: 'https://api.openai.com/v1/responses', apiKey: target.openaiApiKey, model: 'gpt-6-luna', isOpenAiFamily: true });
@@ -411,15 +423,15 @@ export function resolveRoutes(requestedCliModel: string, target: BridgeTarget): 
     if (target.openaiApiKey) {
       routes.push({ provider: 'openai', url: 'https://api.openai.com/v1/responses', apiKey: target.openaiApiKey, model: m, isOpenAiFamily: true });
     }
-    if (target.perplexityApiKey) {
-      routes.push({ provider: 'perplexity', url: 'https://api.perplexity.ai/v1/responses', apiKey: target.perplexityApiKey, model: `openai/${m}`, isOpenAiFamily: true });
+    if (target.openrouterApiKey) {
+      routes.push({ provider: 'openrouter', url: 'https://openrouter.ai/api/v1/responses', apiKey: target.openrouterApiKey, model: `openai/${m}`, isOpenAiFamily: true });
     }
     return routes;
   }
 
   const routes: UpstreamRoute[] = [];
-  if (target.perplexityApiKey) {
-    routes.push({ provider: 'perplexity', url: 'https://api.perplexity.ai/v1/responses', apiKey: target.perplexityApiKey, model: m, isOpenAiFamily: m.startsWith('openai/') });
+  if (target.openrouterApiKey) {
+    routes.push({ provider: 'openrouter', url: 'https://openrouter.ai/api/v1/responses', apiKey: target.openrouterApiKey, model: m, isOpenAiFamily: m.startsWith('openai/') });
   }
   if (target.openaiApiKey) {
     routes.push({ provider: 'openai', url: 'https://api.openai.com/v1/responses', apiKey: target.openaiApiKey, model: FAILOVER_MODEL, isOpenAiFamily: true, failover: true });
@@ -560,14 +572,14 @@ export class ResponsesBridge {
     const cliModel = String(body.model ?? 'claude-opus-5-5');
     target = helperTarget(target, cliModel, body);
     const stream = body.stream === true;
-    const secrets = [target.openaiApiKey ?? '', target.perplexityApiKey ?? ''].filter(Boolean);
+    const secrets = [target.openaiApiKey ?? '', target.openrouterApiKey ?? ''].filter(Boolean);
     if (isWebSearchRequest(body)) {
       await this.webSearch(body, res, cliModel, stream, target, secrets);
       return;
     }
     const routes = resolveRoutes(cliModel, target);
     if (!routes.length) {
-      const mapped = anthropicErrorPayload(401, 'No OpenAI or Perplexity API key configured for this model', secrets);
+      const mapped = anthropicErrorPayload(401, 'No OpenAI or OpenRouter API key configured for this model', secrets);
       res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
       res.end(JSON.stringify(mapped.body));
       return;
@@ -588,7 +600,7 @@ export class ResponsesBridge {
       for (const route of routes) {
         if (route.failover) {
           if (attempted && !failoverWorthy(lastStatus, lastDetail)) break;
-          console.warn('bridge_failover', JSON.stringify({ from: target.targetModel, to: route.model, status: attempted ? lastStatus : 'no_perplexity_key' }));
+          console.warn('bridge_failover', JSON.stringify({ from: target.targetModel, to: route.model, status: attempted ? lastStatus : 'no_openrouter_key' }));
           const helper = cliModel.startsWith(HELPER_MODEL_PREFIX) ? cliModel.slice(HELPER_MODEL_PREFIX.length) : undefined;
           try { target.onFailover?.({ from: target.targetModel, to: route.model, status: attempted ? lastStatus : 0, ...(helper ? { helper } : {}), ...(attempted && unreachable ? { unreachable: true } : {}) }); } catch { /* notice only */ }
         }
@@ -673,16 +685,16 @@ export class ResponsesBridge {
     const query = webSearchQuery(body);
     if (!query) return fail(400, 'Web search query is empty.');
     const tool = (Array.isArray(body.tools) ? body.tools as Record<string, unknown>[] : []).find(t => typeof t?.type === 'string' && String(t.type).startsWith('web_search_'));
-    const providers: ('perplexity' | 'openai')[] = [...(target.perplexityApiKey ? ['perplexity' as const] : []), ...(target.openaiApiKey ? ['openai' as const] : [])];
-    if (!providers.length) return fail(401, 'Web search needs PERPLEXITY_API_KEY or OPENAI_API_KEY.');
+    const providers: ('openrouter' | 'openai')[] = [...(target.openrouterApiKey ? ['openrouter' as const] : []), ...(target.openaiApiKey ? ['openai' as const] : [])];
+    if (!providers.length) return fail(401, 'Web search needs OPENROUTER_API_KEY or OPENAI_API_KEY.');
     let hits: SearchHit[] | undefined;
     let answer = '';
-    let usedProvider: 'perplexity' | 'openai' = providers[0];
+    let usedProvider: 'openrouter' | 'openai' = providers[0];
     let lastStatus = 503, lastDetail = 'Web search failed';
     for (const provider of providers) {
       try {
-        const found = provider === 'perplexity'
-          ? await this.searchPerplexity(query, tool, target.perplexityApiKey!)
+        const found = provider === 'openrouter'
+          ? await this.searchOpenRouter(query, tool, target.openrouterApiKey!)
           : await this.searchOpenAi(query, tool, target.openaiApiKey!);
         if ('status' in found) {
           lastStatus = found.status; lastDetail = found.detail;
@@ -711,7 +723,7 @@ export class ResponsesBridge {
     const summary = hits.length
       ? hits.map((h, i) => `${i + 1}. ${h.title}${h.date ? ` (${h.date})` : ''}\n${h.url}\n${(h.snippet ?? '').replace(/\s+/g, ' ').trim().slice(0, 700)}`).join('\n\n')
       : 'No results found.';
-    const label = usedProvider === 'perplexity' ? 'Perplexity Search' : 'OpenAI web search';
+    const label = usedProvider === 'openrouter' ? 'OpenRouter Search' : 'OpenAI web search';
     const content = [
       { type: 'server_tool_use', id: toolId, name: 'web_search', input: { query } },
       { type: 'web_search_tool_result', tool_use_id: toolId, content: results },
@@ -740,19 +752,15 @@ export class ResponsesBridge {
     res.end();
   }
 
-  private async searchPerplexity(query: string, tool: Record<string, unknown> | undefined, key: string): Promise<{ hits: SearchHit[]; answer?: string } | { status: number; detail: string }> {
-    const r = await this.fetcher('https://api.perplexity.ai/search', {
+  private async searchOpenRouter(query: string, tool: Record<string, unknown> | undefined, key: string): Promise<{ hits: SearchHit[]; answer?: string } | { status: number; detail: string }> {
+    const r = await this.fetcher('https://openrouter.ai/api/v1/responses', {
       method: 'POST',
       headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-      body: JSON.stringify(perplexitySearchBody(query, tool)),
-      signal: AbortSignal.timeout(60_000),
+      body: JSON.stringify(openRouterSearchBody(query, tool)),
+      signal: AbortSignal.timeout(90_000),
     });
     if (!r.ok) return { status: r.status, detail: await r.text().catch(() => `HTTP ${r.status}`) };
-    const json = await r.json() as { results?: unknown };
-    return { hits: (Array.isArray(json.results) ? json.results : []).flatMap(x => {
-      const h = x as Record<string, unknown>;
-      return typeof h?.url === 'string' && h.url ? [{ title: String(h.title ?? h.url), url: h.url, ...(typeof h.snippet === 'string' ? { snippet: h.snippet } : {}), ...(typeof h.date === 'string' ? { date: h.date } : {}) }] : [];
-    }) };
+    return parseOpenAiSearch(await r.json() as Record<string, unknown>);
   }
 
   /** OpenAI built-in web_search through the Responses API (fallback when Perplexity is missing or failing). */
@@ -978,7 +986,7 @@ export class ResponsesBridge {
       }
       if (failure) {
         // A provider failure after the stream started must reach the CLI as an API error, never as an empty answer.
-        const secrets = [target.openaiApiKey ?? '', target.perplexityApiKey ?? ''].filter(Boolean);
+        const secrets = [target.openaiApiKey ?? '', target.openrouterApiKey ?? ''].filter(Boolean);
         const status = /rate|quota|429/i.test(failure.code) ? 429 : /credit|billing|insufficient/i.test(failure.code + failure.message) ? 402 : /overload/i.test(failure.code) ? 529 : 500;
         console.warn('bridge_upstream_error', JSON.stringify({ provider: route.provider, model: route.model, status, stream: true, midStream: true, detail: redact(failure.code + ': ' + failure.message, secrets).slice(0, 300) }));
         this.outcome(target, cliModel, { provider: route.provider, model: route.model, ok: false, status });

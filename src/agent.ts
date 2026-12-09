@@ -59,7 +59,7 @@ function apiFailure(error: string | undefined, detail: string): AgentApiError {
   // Inspect only SDK-marked error frames, never ordinary model text. Never
   // echo upstream descriptions, which may contain prompts or credentials.
   if (error === 'authentication_failed' || error === 'cloud_credential_error') {
-    return new AgentApiError('authentication_failed', 'Claude API key was rejected. Update the API key in Render (OPENAI_API_KEY / PERPLEXITY_API_KEY in bridge mode); this is an authentication failure, not a model switch.');
+    return new AgentApiError('authentication_failed', 'Claude API key was rejected. Update the API key in Render (OPENAI_API_KEY / OPENROUTER_API_KEY in bridge mode); this is an authentication failure, not a model switch.');
   }
   if (error === 'billing_error' || /credit balance|insufficient credits|credit.*too low/i.test(detail)) {
     return new AgentApiError('billing_error', 'Claude API billing or credits blocked this request. Check the provider account balance (OpenAI or Perplexity in bridge mode) and billing settings.');
@@ -117,7 +117,7 @@ export function bridgeEnvironment(config: Config, targetModel: string, fast: boo
   if (config.apiKey || config.oauthToken || !config.bridge) {
     return { env: base, release: () => {} };
   }
-  const reg = config.bridge.register({ targetModel, fast, effort, openaiApiKey: config.openaiApiKey, perplexityApiKey: config.perplexityApiKey, ...(onFailover ? { onFailover } : {}), ...(helpers ? { helpers } : {}) });
+  const reg = config.bridge.register({ targetModel, fast, effort, openaiApiKey: config.openaiApiKey, openrouterApiKey: config.openrouterApiKey, ...(onFailover ? { onFailover } : {}), ...(helpers ? { helpers } : {}) });
   return {
     env: {
       ...base,
@@ -138,10 +138,10 @@ const IDLE = Symbol('idle');
 
 /** The owner notice when one request runs on the OpenAI failover model: whose model (chat or a named helper), why, and that it is per request. */
 export function failoverNotice(info: { from: string; to: string; status: number; helper?: string; unreachable?: boolean }): string {
-  const why = !info.status ? 'no Perplexity key is available' : info.unreachable ? 'Perplexity could not be reached' : `Perplexity returned HTTP ${info.status}`;
+  const why = !info.status ? 'no OpenRouter key is available' : info.unreachable ? 'OpenRouter could not be reached' : `OpenRouter returned HTTP ${info.status}`;
   const who = info.helper ? `the ${info.helper} helper (its own model ${modelLabel(info.from)}; your chat model is unchanged)` : `your chat model ${modelLabel(info.from)}`;
   return `${why[0].toUpperCase() + why.slice(1)}, so one request from ${who} was answered by ${modelLabel(info.to)} through OpenAI instead. `
-    + (info.status ? 'Every new request tries Perplexity first again; no further notice is sent when it works.' : 'Add a Perplexity key to use Perplexity again.');
+    + (info.status ? 'Every new request tries OpenRouter first again; no further notice is sent when it works.' : 'Add an OpenRouter key to use OpenRouter again.');
 }
 
 export class ClaudeRunner implements Runner {

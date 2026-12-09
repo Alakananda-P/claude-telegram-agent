@@ -17,7 +17,7 @@ export const keyRecordSchema = z.object({
 });
 export type KeyRecord = z.infer<typeof keyRecordSchema>;
 /** model: the configured Claude model (finding 13), so the probe never depends on one hard-coded model id. */
-export type CredentialKind = 'api' | 'oauth' | 'openai' | 'perplexity';
+export type CredentialKind = 'api' | 'oauth' | 'openai' | 'openrouter';
 export type KeyProbe = (key: string, signal: AbortSignal, model?: string, kind?: CredentialKind) => Promise<{ ok: boolean; kind?: KeyReason; retryAfterMs?: number }>;
 /** Used only when no model is passed (old callers). */
 const FALLBACK_PROBE_MODEL = 'claude-sonnet-5-5';
@@ -58,7 +58,7 @@ export class KeyPool {
     else if (config.apiKey) {
       for (const key of [config.apiKey, ...(config.backupKeys ?? [])]) sources.push({ key, kind: 'api' });
     }
-    if (config.perplexityApiKey) sources.push({ key: config.perplexityApiKey, kind: 'perplexity', label: 'Perplexity' });
+    if (config.openrouterApiKey) sources.push({ key: config.openrouterApiKey, kind: 'openrouter', label: 'OpenRouter' });
     if (config.openaiApiKey) sources.push({ key: config.openaiApiKey, kind: 'openai', label: 'OpenAI' });
     const unique = [...new Map(sources.map(source => [source.key, source])).values()];
     let anthropicIdx = 0;
@@ -84,7 +84,7 @@ export class KeyPool {
     if (store.data.activeKeyId && store.data.keyRecords![store.data.activeKeyId]?.status === 'retired') delete store.data.activeKeyId;
   }
   private configuredIds() {
-    const keys = [this.config.apiKey, ...(this.config.backupKeys ?? []), this.config.oauthToken ?? '', this.config.perplexityApiKey ?? '', this.config.openaiApiKey ?? ''].filter(Boolean);
+    const keys = [this.config.apiKey, ...(this.config.backupKeys ?? []), this.config.oauthToken ?? '', this.config.openrouterApiKey ?? '', this.config.openaiApiKey ?? ''].filter(Boolean);
     return new Set(keys.map(key => createHash('sha256').update(key).digest('hex').slice(0, 16)));
   }
   private forget(id: string, reason: string) {
@@ -127,7 +127,7 @@ export class KeyPool {
     catch { return undefined; }
   }
   configFor(credential: Credential): Config {
-    if (credential.kind === 'openai' || credential.kind === 'perplexity') return { ...this.config };
+    if (credential.kind === 'openai' || credential.kind === 'openrouter') return { ...this.config };
     return { ...this.config, apiKey: credential.kind === 'api' ? credential.key : '', oauthToken: credential.kind === 'oauth' ? credential.key : undefined };
   }
   async begin(id: string) {
@@ -242,11 +242,11 @@ export function messageProbe(ledger?: UsageLedger, fetcher: typeof fetch = fetch
         : response.status === 429 ? 'rate_limit' : response.status >= 500 ? 'server_error' : 'unknown';
       return { ok: false, kind: errKind };
     }
-    if (credKind === 'perplexity') {
-      const response = await fetcher('https://api.perplexity.ai/v1/responses', {
+    if (credKind === 'openrouter') {
+      const response = await fetcher('https://openrouter.ai/api/v1/responses', {
         method: 'POST',
         headers: { authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: 'anthropic/claude-haiku-5-5', input: 'OK', max_output_tokens: 16 }),
+        body: JSON.stringify({ model: 'anthropic/claude-haiku-5.5', input: 'OK', max_output_tokens: 16 }),
         signal,
         redirect: 'error',
       });

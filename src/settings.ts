@@ -5,42 +5,43 @@ export const MODELS = { fable: 'claude-fable-5-1', opus: 'claude-opus-5-5', sonn
 export interface BrainModelSpec {
   id: string;
   label: string;
-  provider: 'openai' | 'perplexity';
+  provider: 'openai' | 'openrouter';
   cliModel: string;
   fast?: boolean;
   reasoningEffort?: boolean;
 }
 
-/** Curated OpenAI + Perplexity models available through the Claude Code bridge. */
+/** Curated OpenAI + OpenRouter models available through the Claude Code bridge. */
 export const BRAIN_MODELS: readonly BrainModelSpec[] = Object.freeze([
-  { id: 'anthropic/claude-opus-5-5', label: 'Claude Opus 5.5', provider: 'perplexity', cliModel: 'claude-opus-5-5', reasoningEffort: true },
-  { id: 'anthropic/claude-sonnet-5-5', label: 'Claude Sonnet 5.5', provider: 'perplexity', cliModel: 'claude-sonnet-5-5', reasoningEffort: true },
-  { id: 'anthropic/claude-fable-5-2', label: 'Claude Fable 5.2', provider: 'perplexity', cliModel: 'claude-fable-5-2', reasoningEffort: true },
+  { id: 'anthropic/claude-opus-5.5', label: 'Claude Opus 5.5', provider: 'openrouter', cliModel: 'claude-opus-5-5', reasoningEffort: true },
+  { id: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5', provider: 'openrouter', cliModel: 'claude-sonnet-5-5', reasoningEffort: true },
+  { id: 'anthropic/claude-fable-5.2', label: 'Claude Fable 5.2', provider: 'openrouter', cliModel: 'claude-fable-5-2', reasoningEffort: true },
   { id: 'gpt-6.2-sol', label: 'GPT 6.2 Sol', provider: 'openai', cliModel: 'claude-opus-5-5', fast: true, reasoningEffort: true },
   { id: 'gpt-6.2-astra', label: 'GPT 6.2 Astra', provider: 'openai', cliModel: 'claude-opus-5-5', reasoningEffort: true },
   { id: 'gpt-6.1-terra', label: 'GPT 6.1 Terra', provider: 'openai', cliModel: 'claude-opus-5-5', reasoningEffort: true },
   { id: 'gpt-6-luna', label: 'GPT 6 Luna', provider: 'openai', cliModel: 'claude-opus-5-5', reasoningEffort: true },
-  { id: 'google/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', provider: 'perplexity', cliModel: 'claude-opus-5-5', reasoningEffort: true },
-  { id: 'google/gemini-4-argon', label: 'Gemini 4 Argon', provider: 'perplexity', cliModel: 'claude-opus-5-5', reasoningEffort: true },
-  { id: 'google/gemini-4-neon', label: 'Gemini 4 Neon', provider: 'perplexity', cliModel: 'claude-opus-5-5', reasoningEffort: true },
-  { id: 'google/gemini-4-carbon', label: 'Gemini 4 Carbon', provider: 'perplexity', cliModel: 'claude-opus-5-5', reasoningEffort: true },
-  { id: 'perplexity/deepseek-v4-pro-0813', label: 'DeepSeek V4 Pro', provider: 'perplexity', cliModel: 'claude-opus-5-5', reasoningEffort: false },
-  { id: 'perplexity/glm-5.3-flash', label: 'GLM 5.3 Flash', provider: 'perplexity', cliModel: 'claude-opus-5-5', reasoningEffort: true },
-  { id: 'perplexity/kimi-k3', label: 'Kimi K3', provider: 'perplexity', cliModel: 'claude-opus-5-5', reasoningEffort: true },
+  { id: 'google/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', provider: 'openrouter', cliModel: 'claude-opus-5-5', reasoningEffort: true },
+  { id: 'google/gemini-4-argon', label: 'Gemini 4 Argon', provider: 'openrouter', cliModel: 'claude-opus-5-5', reasoningEffort: true },
+  { id: 'google/gemini-4-neon', label: 'Gemini 4 Neon', provider: 'openrouter', cliModel: 'claude-opus-5-5', reasoningEffort: true },
+  { id: 'google/gemini-4-carbon', label: 'Gemini 4 Carbon', provider: 'openrouter', cliModel: 'claude-opus-5-5', reasoningEffort: true },
+  { id: 'deepseek/deepseek-v4-pro-0813', label: 'DeepSeek V4 Pro', provider: 'openrouter', cliModel: 'claude-opus-5-5', reasoningEffort: false },
+  { id: 'z-ai/glm-5.3-flash', label: 'GLM 5.3 Flash', provider: 'openrouter', cliModel: 'claude-opus-5-5', reasoningEffort: true },
+  { id: 'moonshotai/kimi-k3', label: 'Kimi K3', provider: 'openrouter', cliModel: 'claude-opus-5-5', reasoningEffort: true },
 ]);
 
 const BRAIN_MAP = new Map(BRAIN_MODELS.map(m => [m.id, m]));
-export const DEFAULT_BRAIN_MODEL = 'anthropic/claude-opus-5-5';
+export const DEFAULT_BRAIN_MODEL = 'anthropic/claude-opus-5.5';
 const LEGACY_CLAUDE_IDS = new Set(['claude-fable-5-1', 'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5']);
 
-/** Ids of the removed non-Claude models (Gemini, Gemma, Grok, MiniMax, GPT and DeepSeek, plus the
- * OpenRouter Claude fallbacks). Frozen for validation only: old state.json settings and saved tasks may
- * still carry them, and rejecting them would quarantine that state. They never run; claudeSettings()
- * turns them into the default Claude model. */
+/** Ids of the removed non-Claude models (Gemini, Gemma, Grok, MiniMax, GPT, DeepSeek, and old
+ * Perplexity/hyphenated ids). Frozen for validation only: old state.json settings and saved tasks
+ * may still carry them, and rejecting them would quarantine that state. */
 export const LEGACY_EXTERNAL_MODELS: readonly string[] = Object.freeze([
   'gemini-4-neon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemma-4-31b-it', 'grok-4.7', 'MiniMax-M3', 'MiniMax-M3.1-Flash',
   'openai/gpt-6.2-sol', 'deepseek/deepseek-v4.1-flash-1017',
-  'anthropic/claude-opus-5.5', 'anthropic/claude-sonnet-5.5', 'anthropic/claude-fable-5.2', 'anthropic/claude-opus-latest', 'google/gemma-4-31b-it:free',
+  'anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-fable-5-2',
+  'perplexity/deepseek-v4-pro-0813', 'perplexity/glm-5.3-flash', 'perplexity/kimi-k3',
+  'anthropic/claude-opus-latest', 'google/gemma-4-31b-it:free',
 ]);
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type Effort = typeof EFFORTS[number];
@@ -58,11 +59,14 @@ export function supportsReasoningEffort(id: string): boolean {
 export function cliModelFor(id: string): string {
   return BRAIN_MAP.get(id)?.cliModel ?? (isClaudeModel(id) ? id : MODELS.opus);
 }
-/** Maps bare legacy Claude IDs (e.g. claude-opus-5-5 in state.json) to Perplexity equivalents when Anthropic keys are absent. */
-export function mapLegacyClaudeToPerplexity(id: string): string {
-  if (id === 'claude-opus-5-5') return 'anthropic/claude-opus-5-5';
-  if (id === 'claude-sonnet-5-5') return 'anthropic/claude-sonnet-5-5';
-  if (id === 'claude-fable-5-2' || id === 'claude-fable-5-1') return 'anthropic/claude-fable-5-2';
+/** Maps bare legacy Claude IDs and old Perplexity model IDs to OpenRouter equivalents when Anthropic keys are absent. */
+export function mapLegacyClaudeToOpenRouter(id: string): string {
+  if (id === 'claude-opus-5-5' || id === 'anthropic/claude-opus-5-5') return 'anthropic/claude-opus-5.5';
+  if (id === 'claude-sonnet-5-5' || id === 'anthropic/claude-sonnet-5-5') return 'anthropic/claude-sonnet-5.5';
+  if (id === 'claude-fable-5-2' || id === 'claude-fable-5-1' || id === 'anthropic/claude-fable-5-2') return 'anthropic/claude-fable-5.2';
+  if (id === 'perplexity/deepseek-v4-pro-0813') return 'deepseek/deepseek-v4-pro-0813';
+  if (id === 'perplexity/glm-5.3-flash') return 'z-ai/glm-5.3-flash';
+  if (id === 'perplexity/kimi-k3') return 'moonshotai/kimi-k3';
   return id;
 }
 

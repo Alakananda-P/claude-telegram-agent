@@ -15,10 +15,10 @@ test('helper files parse with defaults and reject bad fields', () => {
   assert.match(parseHelper(file('name: general-purpose\ndescription: d'), 'g.md', 'global').problem!, /built-in/);
   assert.match(parseHelper(file('name: ab\ndescription: d\nmodel: gpt-99'), 'ab.md', 'global').problem!, /unknown model/);
   assert.match(parseHelper('no frontmatter', 'n.md', 'global').problem!, /frontmatter/);
-  assert.equal(resolveHelperModel('sonnet'), 'anthropic/claude-sonnet-5-5');
+  assert.equal(resolveHelperModel('sonnet'), 'anthropic/claude-sonnet-5.5');
   assert.equal(resolveHelperModel('gemini-4-argon'), 'google/gemini-4-argon');
-  assert.equal(resolveHelperModel('Kimi K3'), 'perplexity/kimi-k3');
-  assert.equal(resolveHelperModel('haiku'), 'anthropic/claude-haiku-5-5');
+  assert.equal(resolveHelperModel('Kimi K3'), 'moonshotai/kimi-k3');
+  assert.equal(resolveHelperModel('haiku'), 'anthropic/claude-haiku-5.5');
 });
 
 test('library loads built-ins, global and project files; project wins and problems are reported', async () => {
@@ -44,7 +44,7 @@ test('library loads built-ins, global and project files; project wins and proble
 test('spawn line sets model, effort, tools and budget; the parent can widen or narrow tools per job', () => {
   const p = parseSpawnLine('[[helper model=kimi-k3 effort=high tools=Read,WebSearch,mcp__memory maxTurns=5 color=red]]\nFind the GST rate.');
   assert.equal(p.prompt, 'Find the GST rate.');
-  assert.deepEqual(p.spawn, { model: 'perplexity/kimi-k3', effort: 'high', tools: ['Read', 'WebSearch', 'mcp__memory'], maxTurns: 5 });
+  assert.deepEqual(p.spawn, { model: 'moonshotai/kimi-k3', effort: 'high', tools: ['Read', 'WebSearch', 'mcp__memory'], maxTurns: 5 });
   assert.deepEqual(p.problems, ['unknown key "color"']);
   assert.deepEqual(parseSpawnLine('No line here.'), { spawn: {}, prompt: 'No line here.', problems: [] });
   const def = parseHelper(file('name: researcher\ndescription: d\ntools: Read, Grep\nmaxTurns: 20\neffort: low'), 'r.md', 'global').helper!;
@@ -61,7 +61,7 @@ test('spawn line sets model, effort, tools and budget; the parent can widen or n
 
 test('bridge routes a helper to the model and effort its parent chose', () => {
   const helpers = new Map([['researcher', { model: 'gpt-6-luna', effort: 'low' }]]);
-  const target = { targetModel: 'anthropic/claude-opus-5-5', fast: true, effort: 'high', openaiApiKey: 'oa', perplexityApiKey: 'px', helpers };
+  const target = { targetModel: 'anthropic/claude-opus-5.5', fast: true, effort: 'high', openaiApiKey: 'oa', openrouterApiKey: 'or', helpers };
   const body: Record<string, unknown> = { model: HELPER_MODEL_PREFIX + 'researcher', output_config: { effort: 'high' }, messages: [{ role: 'user', content: 'go' }], max_tokens: 4000 };
   const t = helperTarget(target, String(body.model), body);
   assert.equal(t.targetModel, 'gpt-6-luna'); assert.equal(t.effort, 'low'); assert.equal(t.fast, false);
@@ -73,7 +73,7 @@ test('bridge routes a helper to the model and effort its parent chose', () => {
 });
 
 test('small tool-less requests (auto-mode safety check) get reasoning headroom and low effort', () => {
-  const target = { targetModel: 'anthropic/claude-opus-5-5', fast: false, effort: 'high', perplexityApiKey: 'px' };
+  const target = { targetModel: 'anthropic/claude-opus-5.5', fast: false, effort: 'high', openrouterApiKey: 'or' };
   const [route] = resolveRoutes('claude-opus-5-5', target);
   const req = buildResponsesRequest({ model: 'claude-opus-5-5', max_tokens: 64, messages: [{ role: 'user', content: 'classify' }] }, route, target, false);
   assert.equal(req.max_output_tokens, 64 + SMALL_REQUEST_HEADROOM);
@@ -86,9 +86,9 @@ test('small tool-less requests (auto-mode safety check) get reasoning headroom a
 test('configure_helper queues settings for the next spawn of that helper only', async () => {
   const { HelperQueue, helperServer } = await import('../src/helpers.js');
   const q = new HelperQueue();
-  q.set('researcher', { model: 'gpt-6-luna', maxTurns: 3 }); q.set('researcher', { model: 'perplexity/kimi-k3' });
+  q.set('researcher', { model: 'gpt-6-luna', maxTurns: 3 }); q.set('researcher', { model: 'moonshotai/kimi-k3' });
   assert.deepEqual(q.take('researcher'), { model: 'gpt-6-luna', maxTurns: 3 });
-  assert.deepEqual(q.take('researcher'), { model: 'perplexity/kimi-k3' });
+  assert.deepEqual(q.take('researcher'), { model: 'moonshotai/kimi-k3' });
   assert.equal(q.take('researcher'), undefined);
   assert.equal(q.take('other'), undefined);
   const server = await helperServer([{ name: 'researcher', description: 'd', prompt: 'p', origin: 'global' }], q, ['gpt-6-luna']);
@@ -108,6 +108,6 @@ test('disallowedTools and parent-only tools always win, even with tools=all or M
   assert.equal(helperMayUse(all, 'mcp__helpers__configure_helper'), false, 'a helper can never reconfigure helpers');
   let now = 0;
   const q = new HelperQueue(1000, () => now);
-  q.set('r', { model: 'gpt-6-luna' }); now = 5000; q.set('r', { model: 'perplexity/kimi-k3' });
-  assert.deepEqual(q.take('r'), { model: 'perplexity/kimi-k3' }, 'the stale entry is dropped, not applied');
+  q.set('r', { model: 'gpt-6-luna' }); now = 5000; q.set('r', { model: 'moonshotai/kimi-k3' });
+  assert.deepEqual(q.take('r'), { model: 'moonshotai/kimi-k3' }, 'the stale entry is dropped, not applied');
 });

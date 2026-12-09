@@ -24,13 +24,13 @@ export class ResilientRunner implements Runner {
       const targetModel = request.settings?.model ?? this.config.model;
       if (isOpenAiBrainModel(targetModel)) {
         const openai = available.find(c => c.kind === 'openai');
-        const perplexity = available.find(c => c.kind === 'perplexity');
-        available = openai ? [openai] : perplexity ? [perplexity] : [];
+        const openrouter = available.find(c => c.kind === 'openrouter');
+        available = openai ? [openai] : openrouter ? [openrouter] : [];
       } else {
-        // Perplexity-only model: with Perplexity out (no credit, rejected, missing) the bridge's OpenAI failover runs it.
-        const perplexity = available.find(c => c.kind === 'perplexity');
+        // OpenRouter-routed model: with OpenRouter out (no credit, rejected, missing) the bridge's OpenAI failover runs it.
+        const openrouter = available.find(c => c.kind === 'openrouter');
         const openai = available.find(c => c.kind === 'openai');
-        available = perplexity ? [perplexity] : openai ? [openai] : [];
+        available = openrouter ? [openrouter] : openai ? [openai] : [];
       }
     }
     if (!available.length) throw new AgentApiError('credentials_exhausted', 'No eligible API key remains. Automatic rechecks will detect recovery. Tasks and files are preserved; see /keys.');
@@ -54,7 +54,7 @@ export class ResilientRunner implements Runner {
           const attemptCfg = !bridgeMode ? baseCfg
             : isOpenAiBrainModel(request.settings?.model ?? this.config.model)
               ? (credential.kind === 'openai' ? baseCfg : { ...baseCfg, openaiApiKey: undefined })
-              : (credential.kind === 'openai' ? { ...baseCfg, perplexityApiKey: undefined } : baseCfg);
+              : (credential.kind === 'openai' ? { ...baseCfg, openrouterApiKey: undefined } : baseCfg);
           result = await this.factory(attemptCfg).run(current, async event => {
             if (event.type === 'effect') effects = true;
             if (event.type === 'session') { d.sessionCredentials![event.id] = credential.id; await this.store.save(); }

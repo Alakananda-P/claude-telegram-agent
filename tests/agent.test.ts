@@ -612,11 +612,11 @@ test('fix 4: each helper copy keeps its own grant; a second live copy of the sam
 });
 
 test('failover notice says whose model failed over, why, and that it is per request', () => {
-  const helper = failoverNotice({ from: 'anthropic/claude-sonnet-5-5', to: 'gpt-6.2-sol', status: 503, helper: 'code-reviewer', unreachable: true });
-  assert.match(helper, /^Perplexity could not be reached, so one request from the code-reviewer helper \(its own model Claude Sonnet 5\.5; your chat model is unchanged\) was answered by .+ through OpenAI instead\. Every new request tries Perplexity first again/);
-  const chat = failoverNotice({ from: 'anthropic/claude-opus-5-5', to: 'gpt-6.2-sol', status: 500 });
-  assert.match(chat, /^Perplexity returned HTTP 500, so one request from your chat model Claude Opus 5\.5 was answered by/);
-  assert.match(failoverNotice({ from: 'anthropic/claude-opus-5-5', to: 'gpt-6.2-sol', status: 0 }), /^No Perplexity key is available.*Add a Perplexity key/);
+  const helper = failoverNotice({ from: 'anthropic/claude-sonnet-5.5', to: 'gpt-6.2-sol', status: 503, helper: 'code-reviewer', unreachable: true });
+  assert.match(helper, /^OpenRouter could not be reached, so one request from the code-reviewer helper \(its own model Claude Sonnet 5\.5; your chat model is unchanged\) was answered by .+ through OpenAI instead\. Every new request tries OpenRouter first again/);
+  const chat = failoverNotice({ from: 'anthropic/claude-opus-5.5', to: 'gpt-6.2-sol', status: 500 });
+  assert.match(chat, /^OpenRouter returned HTTP 500, so one request from your chat model Claude Opus 5\.5 was answered by/);
+  assert.match(failoverNotice({ from: 'anthropic/claude-opus-5.5', to: 'gpt-6.2-sol', status: 0 }), /^No OpenRouter key is available.*Add an OpenRouter key/);
 });
 
 test('streaming shape: text and its tool call arrive as separate assistant messages; the text is interim, the final text is sent once', async () => {

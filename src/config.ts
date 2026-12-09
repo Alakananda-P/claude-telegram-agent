@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { DEFAULT_BRAIN_MODEL, EFFORTS, MODELS, familyOf, familySettings, isBrainModel, type Effort } from './settings.js';
+import { DEFAULT_BRAIN_MODEL, EFFORTS, MODELS, familyOf, familySettings, isBrainModel, mapLegacyClaudeToOpenRouter, type Effort } from './settings.js';
 import type { ResponsesBridge } from './bridge.js';
 
 export interface Config {
@@ -7,7 +7,7 @@ export interface Config {
   /** Claude Code OAuth is intentionally separate from API-key credentials. */
   oauthToken?: string;
   openaiApiKey?: string;
-  perplexityApiKey?: string;
+  openrouterApiKey?: string;
   bridge?: ResponsesBridge;
   upgradeGithubToken?: string; upgradeRenderToken?: string; upgradeRenderServiceId?: string;
   model: string; effort: Effort; fast: boolean; permissionMode: 'auto';
@@ -35,7 +35,7 @@ export function configSecrets(c: Config): string[] {
     c.token, c.apiKey,
     ...(c.oauthToken ? [c.oauthToken] : []),
     ...(c.openaiApiKey ? [c.openaiApiKey] : []),
-    ...(c.perplexityApiKey ? [c.perplexityApiKey] : []),
+    ...(c.openrouterApiKey ? [c.openrouterApiKey] : []),
     ...(c.upgradeGithubToken ? [c.upgradeGithubToken] : []),
     ...(c.upgradeRenderToken ? [c.upgradeRenderToken] : []),
     ...(c.backupKeys ?? []),
@@ -76,16 +76,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const apiKey = env.ANTHROPIC_API_KEY?.trim() || '';
   const oauthToken = env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || '';
   const openaiApiKey = env.OPENAI_API_KEY?.trim() || '';
-  const perplexityApiKey = env.PERPLEXITY_API_KEY?.trim() || '';
+  const openrouterApiKey = env.OPENROUTER_API_KEY?.trim() || '';
   if (apiKey && oauthToken) throw new Error('Set exactly one of ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in the private environment.');
-  if (!apiKey && !oauthToken && !openaiApiKey && !perplexityApiKey) {
-    throw new Error('Set OPENAI_API_KEY / PERPLEXITY_API_KEY (or ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN) in the private environment.');
+  if (!apiKey && !oauthToken && !openaiApiKey && !openrouterApiKey) {
+    throw new Error('Set OPENAI_API_KEY / OPENROUTER_API_KEY (or ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN) in the private environment.');
   }
 
   const defaultRequested = !apiKey && !oauthToken
-    ? (perplexityApiKey ? DEFAULT_BRAIN_MODEL : 'gpt-6.2-sol')
+    ? (openrouterApiKey ? DEFAULT_BRAIN_MODEL : 'gpt-6.2-sol')
     : MODELS.opus;
-  const requested = env.CLAUDE_MODEL?.trim() || defaultRequested;
+  const requestedRaw = env.CLAUDE_MODEL?.trim() || defaultRequested;
+  const requested = !apiKey && !oauthToken ? mapLegacyClaudeToOpenRouter(requestedRaw) : requestedRaw;
   let model: string;
   let modelFamily: string | undefined;
   if (isBrainModel(requested)) {
@@ -114,7 +115,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     token, owner, apiKey,
     ...(oauthToken ? { oauthToken } : {}),
     ...(openaiApiKey ? { openaiApiKey } : {}),
-    ...(perplexityApiKey ? { perplexityApiKey } : {}),
+    ...(openrouterApiKey ? { openrouterApiKey } : {}),
     upgradeGithubToken: env.BOT_UPGRADE_GITHUB_TOKEN?.trim() || undefined,
     upgradeRenderToken: env.BOT_UPGRADE_RENDER_API_KEY?.trim() || undefined,
     upgradeRenderServiceId: env.BOT_UPGRADE_RENDER_SERVICE_ID?.trim() || undefined,
