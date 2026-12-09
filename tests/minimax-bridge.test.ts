@@ -67,9 +67,17 @@ test('MiniMaxBridge rotates across both keys, fails over on 402/429, maps Haiku 
         'event: content_block_delta\ndata: ' + JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello from MiniMax' } }),
         'event: message_stop\ndata: ' + JSON.stringify({ type: 'message_stop' }),
       ].join('\n\n') + '\n\n';
-      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      const mid = Math.floor(sse.indexOf('"model"') + 4);
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(sse.slice(0, mid)));
+          controller.enqueue(new TextEncoder().encode(sse.slice(mid)));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
     }
-    return new Response(JSON.stringify({ id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({ id: 'm1', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: 'ok' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
   });
 
   const baseUrl = await bridge.start();
@@ -83,7 +91,7 @@ test('MiniMaxBridge rotates across both keys, fails over on 402/429, maps Haiku 
   });
   t.after(() => reg.release());
 
-  // 1. Two non-stream calls rotate key1 -> key2 automatically
+  // 1. Two non-stream calls rotate key1 -> key2 automatically and rewrite response model back to cliModel
   for (let i = 0; i < 2; i++) {
     const r = await fetch(`${baseUrl}/v1/messages`, {
       method: 'POST',
@@ -91,6 +99,8 @@ test('MiniMaxBridge rotates across both keys, fails over on 402/429, maps Haiku 
       body: JSON.stringify({ model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'hi' }], max_tokens: 16 }),
     });
     assert.equal(r.status, 200);
+    const json = await r.json() as { model?: string };
+    assert.equal(json.model, 'claude-opus-5-5');
   }
   assert.deepEqual(seenKeys, ['mm-key-primary-secret-111', 'mm-key-backup-secret-222']);
   assert.deepEqual(seenModels, ['MiniMax-M4', 'MiniMax-M4']);
@@ -107,6 +117,8 @@ test('MiniMaxBridge rotates across both keys, fails over on 402/429, maps Haiku 
   assert.equal(r3.status, 200);
   const sseText = await r3.text();
   assert.match(sseText, /Hello from MiniMax/);
+  assert.match(sseText, /"model":"claude-haiku-5-5"/);
+  assert.doesNotMatch(sseText, /"model":"MiniMax-M3\.1-Flash"/);
   assert.deepEqual(seenKeys, ['mm-key-primary-secret-111', 'mm-key-backup-secret-222']);
   assert.deepEqual(seenModels, ['MiniMax-M3.1-Flash', 'MiniMax-M3.1-Flash']);
   assert.deepEqual(rotated, [{ fromIndex: 0, toIndex: 1, status: 402 }]);

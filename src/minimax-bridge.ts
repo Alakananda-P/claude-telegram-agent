@@ -46,6 +46,34 @@ function anthropicError(status: number, detail: string, secrets: string[]): { ht
   return { httpStatus: status || 400, body: { type: 'error', error: { type: 'invalid_request_error', message: safe || 'Invalid request' } } };
 }
 
+function rewriteResponseModel(rawJson: string, cliModel: string): string {
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    let changed = false;
+    if (typeof parsed.model === 'string') {
+      parsed.model = cliModel;
+      changed = true;
+    }
+    if (parsed.message && typeof parsed.message === 'object') {
+      const msg = parsed.message as Record<string, unknown>;
+      if (typeof msg.model === 'string') {
+        msg.model = cliModel;
+        changed = true;
+      }
+    }
+    return changed ? JSON.stringify(parsed) : rawJson;
+  } catch {
+    return rawJson;
+  }
+}
+
+function rewriteSseLine(line: string, cliModel: string): string {
+  if (!line.startsWith('data:')) return line;
+  const body = line.slice(5).trimStart();
+  if (!body || body === '[DONE]' || !body.includes('"model"')) return line;
+  return 'data: ' + rewriteResponseModel(body, cliModel);
+}
+
 class BodyTooLarge extends Error {}
 
 export class MiniMaxBridge {
@@ -242,21 +270,43 @@ export class MiniMaxBridge {
         if (!isStream) {
           let payloadText: string;
           try { payloadText = await upstreamRes.text(); } finally { clearTimeout(deadline); }
+          const responseBody = isCountTokens ? payloadText : rewriteResponseModel(payloadText, cliModel);
           target.onOutcome?.({ provider: 'minimax', model: resolved.model, keyIndex, ok: true, status: 200 });
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(payloadText);
+          res.end(responseBody);
           return;
         }
 
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
         const reader = upstreamRes.body?.getReader();
+        const decoder = new TextDecoder('utf-8', { fatal: false });
+        let sseBuffer = '';
+        const flushCompleteLines = () => {
+          let idx: number;
+          while ((idx = sseBuffer.indexOf('\n')) !== -1) {
+            const rawLine = sseBuffer.slice(0, idx);
+            sseBuffer = sseBuffer.slice(idx + 1);
+            const hasCr = rawLine.endsWith('\r');
+            const clean = hasCr ? rawLine.slice(0, -1) : rawLine;
+            const outLine = rewriteSseLine(clean, cliModel) + (hasCr ? '\r\n' : '\n');
+            if (!res.writableEnded) res.write(outLine);
+          }
+        };
         try {
           if (reader) {
             while (true) {
               const { value, done } = await reader.read();
               if (done) break;
               touch();
-              if (!res.writableEnded && value?.length) res.write(Buffer.from(value));
+              if (value?.length) {
+                sseBuffer += decoder.decode(value, { stream: true });
+                flushCompleteLines();
+              }
+            }
+            sseBuffer += decoder.decode();
+            flushCompleteLines();
+            if (sseBuffer.length && !res.writableEnded) {
+              res.write(rewriteSseLine(sseBuffer, cliModel));
             }
           }
           target.onOutcome?.({ provider: 'minimax', model: resolved.model, keyIndex, ok: true, status: 200 });
