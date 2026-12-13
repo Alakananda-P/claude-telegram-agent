@@ -17,9 +17,9 @@ const baseMiniMaxEnv = {
   TELEGRAM_BOT_TOKEN: '123456:abcdefghijklmnopqrstuvw',
   TELEGRAM_OWNER_ID: '123',
   BRAIN_MODE: 'minimax',
-  OPENROUTER_API_KEY: 'sk-or-v1-should-be-disconnected',
+  PERPLEXITY_API_KEY: 'pplx-should-be-disconnected',
   OPENAI_API_KEY: 'sk-proj-should-be-disconnected',
-  CLAUDE_MODEL: 'anthropic/claude-opus-5.5',
+  CLAUDE_MODEL: 'anthropic/claude-opus-5-5',
   MINIMAX_API_KEY: 'mm-key-primary-secret-111',
   MINIMAX_API_KEYS: 'mm-key-primary-secret-111,mm-key-backup-secret-222',
 };
@@ -29,7 +29,7 @@ test('BRAIN_MODE=minimax disconnects main brain credentials without deleting env
   assert.equal(cfg.brainMode, 'minimax');
   assert.equal(cfg.apiKey, '');
   assert.equal(cfg.oauthToken, undefined);
-  assert.equal(cfg.openrouterApiKey, undefined);
+  assert.equal(cfg.perplexityApiKey, undefined);
   assert.equal(cfg.openaiApiKey, undefined);
   assert.equal(cfg.model, DEFAULT_MINIMAX_MODEL);
   assert.deepEqual(cfg.minimaxKeys, ['mm-key-primary-secret-111', 'mm-key-backup-secret-222']);

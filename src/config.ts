@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { DEFAULT_BRAIN_MODEL, DEFAULT_MINIMAX_MODEL, EFFORTS, MODELS, familyOf, familySettings, isBrainModel, isMiniMaxBrainModel, mapLegacyClaudeToOpenRouter, type Effort } from './settings.js';
+import { DEFAULT_BRAIN_MODEL, DEFAULT_MINIMAX_MODEL, EFFORTS, MODELS, familyOf, familySettings, isBrainModel, isMiniMaxBrainModel, mapLegacyClaudeToPerplexity, type Effort } from './settings.js';
 import type { ResponsesBridge } from './bridge.js';
 import type { MiniMaxBridge } from './minimax-bridge.js';
 
@@ -10,7 +10,7 @@ export interface Config {
   /** 'main' = OpenAI/OpenRouter/Anthropic; 'minimax' = Second Brain (disconnects main brain without deleting env keys). */
   brainMode?: 'main' | 'minimax';
   openaiApiKey?: string;
-  openrouterApiKey?: string;
+  perplexityApiKey?: string;
   minimaxKeys?: string[];
   bridge?: ResponsesBridge;
   minimaxBridge?: MiniMaxBridge;
@@ -40,7 +40,7 @@ export function configSecrets(c: Config): string[] {
     c.token, c.apiKey,
     ...(c.oauthToken ? [c.oauthToken] : []),
     ...(c.openaiApiKey ? [c.openaiApiKey] : []),
-    ...(c.openrouterApiKey ? [c.openrouterApiKey] : []),
+    ...(c.perplexityApiKey ? [c.perplexityApiKey] : []),
     ...(c.minimaxKeys ?? []),
     ...(c.upgradeGithubToken ? [c.upgradeGithubToken] : []),
     ...(c.upgradeRenderToken ? [c.upgradeRenderToken] : []),
@@ -87,31 +87,31 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const rawApiKey = env.ANTHROPIC_API_KEY?.trim() || '';
   const rawOauthToken = env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || '';
   const rawOpenaiApiKey = env.OPENAI_API_KEY?.trim() || '';
-  const rawOpenrouterApiKey = env.OPENROUTER_API_KEY?.trim() || '';
+  const rawPerplexityApiKey = env.PERPLEXITY_API_KEY?.trim() || '';
 
   // When Second Brain (minimax) is active, main brain credentials are cleanly disconnected (without deleting env vars).
   const apiKey = brainMode === 'minimax' ? '' : rawApiKey;
   const oauthToken = brainMode === 'minimax' ? '' : rawOauthToken;
   const openaiApiKey = brainMode === 'minimax' ? '' : rawOpenaiApiKey;
-  const openrouterApiKey = brainMode === 'minimax' ? '' : rawOpenrouterApiKey;
+  const perplexityApiKey = brainMode === 'minimax' ? '' : rawPerplexityApiKey;
 
   if (apiKey && oauthToken) throw new Error('Set exactly one of ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in the private environment.');
   if (brainMode === 'minimax' && !minimaxKeys.length) {
     throw new Error('Set MINIMAX_API_KEY / MINIMAX_API_KEYS in the private environment when BRAIN_MODE=minimax.');
   }
-  if (brainMode === 'main' && !apiKey && !oauthToken && !openaiApiKey && !openrouterApiKey) {
-    throw new Error('Set OPENAI_API_KEY / OPENROUTER_API_KEY (or ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN) in the private environment.');
+  if (brainMode === 'main' && !apiKey && !oauthToken && !openaiApiKey && !perplexityApiKey) {
+    throw new Error('Set OPENAI_API_KEY / PERPLEXITY_API_KEY (or ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN) in the private environment.');
   }
 
   const defaultRequested = brainMode === 'minimax'
     ? DEFAULT_MINIMAX_MODEL
     : !apiKey && !oauthToken
-      ? (openrouterApiKey ? DEFAULT_BRAIN_MODEL : 'gpt-6.2-sol')
+      ? (perplexityApiKey ? DEFAULT_BRAIN_MODEL : 'gpt-6.2-sol')
       : MODELS.opus;
   const requestedRaw = brainMode === 'minimax'
     ? (env.MINIMAX_MODEL?.trim() || (isMiniMaxBrainModel(env.CLAUDE_MODEL?.trim() || '') ? env.CLAUDE_MODEL!.trim() : DEFAULT_MINIMAX_MODEL))
     : (env.CLAUDE_MODEL?.trim() || defaultRequested);
-  const requested = brainMode === 'main' && !apiKey && !oauthToken ? mapLegacyClaudeToOpenRouter(requestedRaw) : requestedRaw;
+  const requested = brainMode === 'main' && !apiKey && !oauthToken ? mapLegacyClaudeToPerplexity(requestedRaw) : requestedRaw;
   let model: string;
   let modelFamily: string | undefined;
   if (brainMode === 'minimax' && isMiniMaxBrainModel(requested)) {
@@ -143,7 +143,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...(brainMode !== 'main' ? { brainMode } : {}),
     ...(oauthToken ? { oauthToken } : {}),
     ...(openaiApiKey ? { openaiApiKey } : {}),
-    ...(openrouterApiKey ? { openrouterApiKey } : {}),
+    ...(perplexityApiKey ? { perplexityApiKey } : {}),
     ...(minimaxKeys.length ? { minimaxKeys } : {}),
     upgradeGithubToken: env.BOT_UPGRADE_GITHUB_TOKEN?.trim() || undefined,
     upgradeRenderToken: env.BOT_UPGRADE_RENDER_API_KEY?.trim() || undefined,

@@ -34,7 +34,7 @@ export class HaikuTitles implements TitleGenerator {
     let stream: ReturnType<QueryFactory> | undefined;
     const bridge = config.brainMode === 'minimax'
       ? bridgeEnvironment(config, 'MiniMax-M3.1-Flash', false, 'low')
-      : bridgeEnvironment(config, config.openrouterApiKey ? 'anthropic/claude-haiku-5.5' : 'gpt-6-luna', false, 'low');
+      : bridgeEnvironment(config, config.perplexityApiKey ? 'anthropic/claude-haiku-5-5' : 'gpt-6-luna', false, 'low');
     const steps = new Map<string, { id: string; model: string; usage: Record<string, unknown> }>();
     let title: string | null = null;
     let verified = false;
