@@ -47,6 +47,7 @@ import { richMessageText } from './formatting.js';
 import { reviewDependencies, DependencyReviewError, DEPENDENCY_FILES } from './upgrade-deps.js';
 import { WhatsAppBridge, WA_CALLBACK, type WaSocketFactory } from './whatsapp.js';
 import { RemotePcService, REMOTE_PC_CALLBACK } from './remote-pc.js';
+import { decryptGeminiKeys, saveGeminiVault } from './gemini-vault.js';
 const GIT_BIN = systemBinary('git');
 /** The only push destination for a bot upgrade (anchored: no prefix host can hide in front). */
 const UPGRADE_REMOTE = /^(?:https:\/\/github\.com\/|git@github\.com:)Alakananda-P\/claude-telegram-agent(?:\.git)?$/i;
@@ -1027,6 +1028,18 @@ export class Controller {
     if (['model', 'efforts', 'effort', 'fast', 'session', 'memory'].includes(command ?? '') && !argument) {
       return this.controls(command!);
     }
+    if (command === 'vault_load') {
+      const master = this.config.backupEncryptionKey;
+      if (!master) return this.say('BACKUP_ENCRYPTION_KEY is not configured; cannot decrypt vault.', true);
+      const blob = argument.trim();
+      if (!blob) return this.say('Send `/vault_load MYRAGEM1....` (your encrypted Gemini vault blob). The message will be auto-deleted right after saving.', true);
+      const keys = decryptGeminiKeys(blob, master);
+      if (!keys.length) return this.say('Invalid encrypted vault blob (or encryption key mismatch). Nothing saved.', true);
+      saveGeminiVault(this.config.dataDir, master, keys);
+      this.config.geminiKeys = keys;
+      if (message.message_id !== undefined) await this.messenger.remove(this.config.owner, message.message_id).catch(() => {});
+      return this.say(`✅ Encrypted Gemini vault saved: ${keys.length} key(s) loaded directly into memory (0 plaintext in .env, Render env, or logs).`, true);
+    }
     if (command === 'stop') {
       if (!this.running && !stopping) {
         // W48-09: nothing runs, but tasks may wait for the Claude API; Stop removes them from the retry list.
@@ -1094,10 +1107,10 @@ export class Controller {
         if (command === 'model') {
           if (this.minimaxMode) {
             const q = argument.trim().toLowerCase();
-            const alias: Record<string, string> = { m4: 'MiniMax-M4', flash: 'MiniMax-M3.1-Flash', 'm3.1-flash': 'MiniMax-M3.1-Flash', helium: 'gemini-4-helium', 'gemini-4-helium': 'gemini-4-helium' };
+            const alias: Record<string, string> = { m4: 'MiniMax-M4', flash: 'MiniMax-M3.1-Flash', 'm3.1-flash': 'MiniMax-M3.1-Flash', helium: 'gemini-4-helium', 'gemini-4-helium': 'gemini-4-helium', 'gflash': 'gemini-3.8-flash', '3.8-flash': 'gemini-3.8-flash', 'gemini-3.8-flash': 'gemini-3.8-flash' };
             const resolvedArg = (alias[q] ?? argument.trim()).toLowerCase();
             const matched = MINIMAX_BRAIN_MODELS.find(m => m.id.toLowerCase() === resolvedArg || m.label.toLowerCase() === q);
-            if (!matched) return this.panel('Unknown Second Brain model. Choose MiniMax-M4, MiniMax-M3.1-Flash, or Gemini 4 Helium from /model.');
+            if (!matched) return this.panel('Unknown Second Brain model. Choose MiniMax-M4, MiniMax-M3.1-Flash, Gemini 4 Helium, or Gemini 3.8 Flash from /model.');
             const { family: _old, ...rest } = next;
             next = { ...rest, model: matched.id };
           } else if (this.bridgeMode) {

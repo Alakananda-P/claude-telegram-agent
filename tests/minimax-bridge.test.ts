@@ -38,7 +38,7 @@ test('BRAIN_MODE=minimax disconnects main brain credentials without deleting env
   assert.ok(secrets.includes('mm-key-primary-secret-111'));
   assert.ok(secrets.includes('mm-key-backup-secret-222'));
 
-  assert.deepEqual(MINIMAX_BRAIN_MODELS.map(m => m.id), ['MiniMax-M4', 'MiniMax-M3.1-Flash', 'gemini-4-helium']);
+  assert.deepEqual(MINIMAX_BRAIN_MODELS.map(m => m.id), ['MiniMax-M4', 'MiniMax-M3.1-Flash', 'gemini-4-helium', 'gemini-3.8-flash']);
   assert.deepEqual([...GEMINI_HELIUM_EFFORTS], ['low', 'medium', 'high', 'xhigh']);
   for (const m of MINIMAX_BRAIN_MODELS) {
     assert.equal(validSettings({ model: m.id, effort: 'high', fast: false }), true, m.id);
