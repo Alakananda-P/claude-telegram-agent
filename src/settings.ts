@@ -39,6 +39,7 @@ export const MINIMAX_BRAIN_MODELS: readonly BrainModelSpec[] = Object.freeze([
   { id: 'MiniMax-M3.1-Flash', label: 'MiniMax M3.1 Flash', provider: 'minimax', cliModel: 'claude-sonnet-5-5', fast: true, reasoningEffort: true },
   { id: 'gemini-4-helium', label: 'Gemini 4 Helium', provider: 'gemini', cliModel: 'claude-opus-5-5', reasoningEffort: true },
   { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', provider: 'gemini', cliModel: 'claude-sonnet-5-5', fast: true, reasoningEffort: true },
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', provider: 'gemini', cliModel: 'claude-sonnet-5-5', fast: true, reasoningEffort: true },
 ]);
 const MINIMAX_MAP = new Map(MINIMAX_BRAIN_MODELS.map(m => [m.id, m]));
 export const DEFAULT_MINIMAX_MODEL = 'MiniMax-M4';

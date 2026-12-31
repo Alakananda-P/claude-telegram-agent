@@ -1110,10 +1110,10 @@ export class Controller {
         if (command === 'model') {
           if (this.minimaxMode) {
             const q = argument.trim().toLowerCase();
-            const alias: Record<string, string> = { m4: 'MiniMax-M4', flash: 'MiniMax-M3.1-Flash', 'm3.1-flash': 'MiniMax-M3.1-Flash', helium: 'gemini-4-helium', 'gemini-4-helium': 'gemini-4-helium', 'gflash': 'gemini-3.8-flash', '3.8-flash': 'gemini-3.8-flash', 'gemini-3.8-flash': 'gemini-3.8-flash' };
+            const alias: Record<string, string> = { m4: 'MiniMax-M4', flash: 'MiniMax-M3.1-Flash', 'm3.1-flash': 'MiniMax-M3.1-Flash', helium: 'gemini-4-helium', 'gemini-4-helium': 'gemini-4-helium', 'gflash': 'gemini-3.8-flash', '3.8-flash': 'gemini-3.8-flash', 'gemini-3.8-flash': 'gemini-3.8-flash', '2.5-flash': 'gemini-2.5-flash', 'g25': 'gemini-2.5-flash', 'gemini-2.5-flash': 'gemini-2.5-flash' };
             const resolvedArg = (alias[q] ?? argument.trim()).toLowerCase();
             const matched = MINIMAX_BRAIN_MODELS.find(m => m.id.toLowerCase() === resolvedArg || m.label.toLowerCase() === q);
-            if (!matched) return this.panel('Unknown Second Brain model. Choose MiniMax-M4, MiniMax-M3.1-Flash, Gemini 4 Helium, or Gemini 3.8 Flash from /model.');
+            if (!matched) return this.panel('Unknown Second Brain model. Choose MiniMax-M4, MiniMax-M3.1-Flash, Gemini 4 Helium, Gemini 3.8 Flash, or Gemini 2.5 Flash from /model.');
             const { family: _old, ...rest } = next;
             next = { ...rest, model: matched.id };
           } else if (this.bridgeMode) {
