@@ -3,7 +3,7 @@ import { AgentApiError, ClaudeRunner, type Runner, type AgentRequest, type Agent
 import type { Config } from './config.js';
 import type { StateStore } from './state.js';
 import { KeyPool } from './key-pool.js';
-import { isOpenAiBrainModel } from './settings.js';
+import { isGeminiBrainModel, isOpenAiBrainModel } from './settings.js';
 
 /** Busy or unreachable API: worth one more try on the same key (M2). */
 export const BUSY_API_KINDS = ['overloaded', 'server_error', 'network_error'];
@@ -15,6 +15,11 @@ export class ResilientRunner implements Runner {
   constructor(private config: Config, private store: StateStore, private factory: (c: Config) => Runner = c => new ClaudeRunner(c), private backoffMs = 2000, pool?: KeyPool) { this.pool = pool ?? new KeyPool(config, store); }
   async run(request: AgentRequest, emit: (e: AgentEvent) => void | Promise<void>, abort: AbortController) {
     const d = this.store.data; d.sessionCredentials ??= Object.create(null); d.disabledKeyIds ??= []; d.health ??= {};
+    // Second Brain Gemini models use their own AES-256-GCM rotating 10-key vault inside MiniMaxBridge,
+    // so never block or fail them on MiniMax's KeyPool status.
+    if (this.config.brainMode === 'minimax' && isGeminiBrainModel(request.settings?.model ?? this.config.model) && (this.config.geminiKeys?.length ?? 0) > 0) {
+      return this.factory(this.config).run(request, emit, abort);
+    }
     let available;
     // M2: a key cooling down after a busy API is still better than no key at all.
     try { available = this.pool.available(); if (!available.length) available = this.pool.available(true).slice(0, 1); }

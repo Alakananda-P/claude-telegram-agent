@@ -1038,6 +1038,9 @@ export class Controller {
       saveGeminiVault(this.config.dataDir, master, keys);
       this.config.geminiKeys = keys;
       if (message.message_id !== undefined) await this.messenger.remove(this.config.owner, message.message_id).catch(() => {});
+      if (this.store.data.queuePaused && this.store.data.queuePauseReason?.startsWith('api:') && isGeminiBrainModel(this.resolved(this.settings).model)) {
+        void this.resumeAfterApiPause('check').catch(() => {});
+      }
       return this.say(`✅ Encrypted Gemini vault saved: ${keys.length} key(s) loaded directly into memory (0 plaintext in .env, Render env, or logs).`, true);
     }
     if (command === 'stop') {
@@ -1144,6 +1147,9 @@ export class Controller {
         }
         this.store.data.settings = next;
         await this.store.save();
+        if (this.store.data.queuePaused && this.store.data.queuePauseReason?.startsWith('api:') && isGeminiBrainModel(next.model) && (this.config.geminiKeys?.length ?? 0) > 0) {
+          void this.resumeAfterApiPause('check').catch(() => {});
+        }
         await this.controls(command!); await this.dismiss('controls', 3000); return;
       }
       if (command === 'memory') {
