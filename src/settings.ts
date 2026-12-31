@@ -5,7 +5,7 @@ export const MODELS = { fable: 'claude-fable-5-1', opus: 'claude-opus-5-5', sonn
 export interface BrainModelSpec {
   id: string;
   label: string;
-  provider: 'openai' | 'perplexity' | 'minimax';
+  provider: 'openai' | 'perplexity' | 'minimax' | 'gemini';
   cliModel: string;
   fast?: boolean;
   reasoningEffort?: boolean;
@@ -32,10 +32,12 @@ export const BRAIN_MODELS: readonly BrainModelSpec[] = Object.freeze([
 const BRAIN_MAP = new Map(BRAIN_MODELS.map(m => [m.id, m]));
 export const DEFAULT_BRAIN_MODEL = 'anthropic/claude-opus-5-5';
 
-/** Second Brain: MiniMax models (dispatched through MiniMaxBridge with rotating backup keys). */
+/** Second Brain: MiniMax + encrypted Gemini 4 Helium models (dispatched through MiniMaxBridge). */
+export const GEMINI_HELIUM_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 export const MINIMAX_BRAIN_MODELS: readonly BrainModelSpec[] = Object.freeze([
   { id: 'MiniMax-M4', label: 'MiniMax M4', provider: 'minimax', cliModel: 'claude-opus-5-5', reasoningEffort: true },
   { id: 'MiniMax-M3.1-Flash', label: 'MiniMax M3.1 Flash', provider: 'minimax', cliModel: 'claude-sonnet-5-5', fast: true, reasoningEffort: true },
+  { id: 'gemini-4-helium', label: 'Gemini 4 Helium', provider: 'gemini', cliModel: 'claude-opus-5-5', reasoningEffort: true },
 ]);
 const MINIMAX_MAP = new Map(MINIMAX_BRAIN_MODELS.map(m => [m.id, m]));
 export const DEFAULT_MINIMAX_MODEL = 'MiniMax-M4';
@@ -57,6 +59,7 @@ export function isLegacyExternalModel(id: string): boolean { return LEGACY_EXTER
 export function brainModelSpec(id: string): BrainModelSpec | undefined { return BRAIN_MAP.get(id) ?? MINIMAX_MAP.get(id); }
 export function isBrainModel(id: string): boolean { return BRAIN_MAP.has(id); }
 export function isMiniMaxBrainModel(id: string): boolean { return MINIMAX_MAP.has(id); }
+export function isGeminiBrainModel(id: string): boolean { return MINIMAX_MAP.get(id)?.provider === 'gemini'; }
 export function isOpenAiBrainModel(id: string): boolean { return BRAIN_MAP.get(id)?.provider === 'openai'; }
 export function supportsFast(id: string): boolean { return (BRAIN_MAP.get(id) ?? MINIMAX_MAP.get(id))?.fast === true || FAST_MODELS.includes(id); }
 export function supportsReasoningEffort(id: string): boolean {

@@ -1354,7 +1354,7 @@ test('WhatsApp: sends wait for a tap on the tracked wa- panel; typed, forged and
   const client = new Client({ name: 'wa', version: '1' }), [a, b] = InMemoryTransport.createLinkedPair();
   await server.instance.connect(b); await client.connect(a);
   const tools = (await client.listTools()).tools.map(t => t.name);
-  for (const name of ['wa_status', 'wa_connect', 'wa_list_chats', 'wa_read_chat', 'wa_search', 'wa_unread', 'wa_read_media', 'wa_transcribe', 'wa_send_text', 'wa_send_file', 'wa_react', 'wa_forward', 'wa_edit', 'wa_delete', 'wa_logout', 'wa_withdraw']) { assert.ok(tools.includes(name), name); assert.ok(AUTO_WORKSPACE_TOOL_NAMES.includes('mcp__workspace__' + name)); }
+  for (const name of ['wa_status', 'wa_connect', 'wa_list_chats', 'wa_read_chat', 'wa_msg_status', 'wa_search', 'wa_unread', 'wa_read_media', 'wa_transcribe', 'wa_send_text', 'wa_send_file', 'wa_react', 'wa_forward', 'wa_edit', 'wa_delete', 'wa_logout', 'wa_withdraw', 'wa_worker_templates', 'wa_worker_create', 'wa_worker_list', 'wa_worker_stop']) { assert.ok(tools.includes(name), name); assert.ok(AUTO_WORKSPACE_TOOL_NAMES.includes('mcp__workspace__' + name)); }
   const staged = await client.callTool({ name: 'wa_send_text', arguments: { to: 'Rahul', text: 'Namaste' } });
   assert.ok(!staged.isError); assert.match(JSON.stringify(staged.content), /approvalRequested/);
   const listed = await client.callTool({ name: 'wa_list_chats', arguments: {} });

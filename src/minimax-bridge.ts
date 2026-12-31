@@ -7,7 +7,7 @@ import { redact } from './safety.js';
 import { HELPER_MODEL_PREFIX } from './bridge.js';
 
 export interface MiniMaxOutcome {
-  provider: 'minimax';
+  provider: 'minimax' | 'gemini';
   model: string;
   keyIndex: number;
   ok: boolean;
@@ -17,6 +17,8 @@ export interface MiniMaxOutcome {
 export interface MiniMaxTarget {
   targetModel: string;
   keys: string[];
+  geminiKeys?: string[];
+  effort?: string;
   helpers?: Map<string, { model?: string; effort?: string }>;
   onOutcome?: (info: MiniMaxOutcome) => void;
   onRotate?: (info: { fromIndex: number; toIndex: number; status: number; model: string }) => void;
@@ -24,9 +26,105 @@ export interface MiniMaxTarget {
 
 const KEY_PREFIX = 'sk-ant-api03-mmbridge-';
 const UPSTREAM_BASE = 'https://api.minimax.io/anthropic';
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const UPSTREAM_IDLE_MS = 180_000;
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const HAIKU_REPLACEMENT_MODEL = 'MiniMax-M3.1-Flash';
+const GEMINI_ALLOWED_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
+
+function stripSchemaUnsupported(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(stripSchemaUnsupported);
+  if (!node || typeof node !== 'object') return node;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (['$schema', '$id', '$ref', '$defs', 'definitions', 'additionalProperties', 'exclusiveMinimum', 'exclusiveMaximum', 'propertyNames', 'const', 'examples'].includes(k)) continue;
+    out[k] = stripSchemaUnsupported(v);
+  }
+  return out;
+}
+
+function normalizeGeminiEffort(raw: unknown): 'low' | 'medium' | 'high' | 'xhigh' {
+  const s = String(raw ?? 'high').trim().toLowerCase();
+  if (s === 'max') return 'xhigh';
+  return GEMINI_ALLOWED_EFFORTS.has(s) ? (s as 'low' | 'medium' | 'high' | 'xhigh') : 'high';
+}
+
+function buildGeminiRequest(body: Record<string, unknown>, effort: string, sigMap: Map<string, string>): Record<string, unknown> {
+  const sysParts: Record<string, unknown>[] = [];
+  if (typeof body.system === 'string' && body.system.trim()) sysParts.push({ text: body.system });
+  else if (Array.isArray(body.system)) {
+    for (const blk of body.system) {
+      if (blk && typeof blk === 'object' && (blk as { type?: string }).type === 'text' && typeof (blk as { text?: string }).text === 'string') {
+        sysParts.push({ text: (blk as { text: string }).text });
+      }
+    }
+  }
+
+  const toolNames = new Map<string, string>();
+  const contents: { role: string; parts: Record<string, unknown>[] }[] = [];
+  const msgs = Array.isArray(body.messages) ? body.messages : [];
+  for (const msg of msgs) {
+    if (!msg || typeof msg !== 'object') continue;
+    const role = (msg as { role?: string }).role === 'assistant' ? 'model' : 'user';
+    const content = (msg as { content?: unknown }).content;
+    const parts: Record<string, unknown>[] = [];
+    if (typeof content === 'string') {
+      if (content) parts.push({ text: content });
+    } else if (Array.isArray(content)) {
+      for (const blk of content) {
+        if (!blk || typeof blk !== 'object') continue;
+        const b = blk as Record<string, unknown>;
+        if (b.type === 'text' && typeof b.text === 'string' && b.text) {
+          parts.push({ text: b.text });
+        } else if (b.type === 'image' && b.source && typeof b.source === 'object') {
+          const src = b.source as Record<string, unknown>;
+          if (src.type === 'base64' && typeof src.data === 'string' && typeof src.media_type === 'string') {
+            parts.push({ inlineData: { mimeType: src.media_type, data: src.data } });
+          }
+        } else if (b.type === 'tool_use' && typeof b.name === 'string') {
+          const id = typeof b.id === 'string' ? b.id : '';
+          if (id) toolNames.set(id, b.name);
+          const part: Record<string, unknown> = { functionCall: { name: b.name, args: b.input && typeof b.input === 'object' ? b.input : {} } };
+          const sig = id ? sigMap.get(id) : undefined;
+          if (sig) part.thoughtSignature = sig;
+          parts.push(part);
+        } else if (b.type === 'tool_result') {
+          const id = typeof b.tool_use_id === 'string' ? b.tool_use_id : '';
+          const name = toolNames.get(id) ?? 'tool';
+          let text = '';
+          if (typeof b.content === 'string') text = b.content;
+          else if (Array.isArray(b.content)) text = b.content.map(x => (x && typeof x === 'object' && typeof (x as { text?: string }).text === 'string') ? (x as { text: string }).text : '').filter(Boolean).join('\n');
+          parts.push({ functionResponse: { name, response: { result: text || '(empty)', ...(b.is_error ? { error: true } : {}) } } });
+        }
+      }
+    }
+    if (parts.length) contents.push({ role, parts });
+  }
+
+  const tools: Record<string, unknown>[] = [];
+  if (Array.isArray(body.tools) && body.tools.length) {
+    const decls: Record<string, unknown>[] = [];
+    for (const t of body.tools) {
+      if (!t || typeof t !== 'object') continue;
+      const tool = t as Record<string, unknown>;
+      if (typeof tool.name !== 'string' || !tool.name) continue;
+      const params = tool.input_schema && typeof tool.input_schema === 'object' ? stripSchemaUnsupported(tool.input_schema) : { type: 'object', properties: {} };
+      decls.push({ name: tool.name, description: typeof tool.description === 'string' ? tool.description : '', parameters: params });
+    }
+    if (decls.length) tools.push({ functionDeclarations: decls });
+  }
+
+  const reqOut: Record<string, unknown> = {
+    contents,
+    generationConfig: {
+      maxOutputTokens: Math.min(65536, Math.max(256, Number(body.max_tokens ?? 8192) || 8192)),
+      thinkingConfig: { thinkingLevel: normalizeGeminiEffort(effort) },
+    },
+  };
+  if (sysParts.length) reqOut.systemInstruction = { parts: sysParts };
+  if (tools.length) reqOut.tools = tools;
+  return reqOut;
+}
 
 function shouldRotate(status: number, detail: string): boolean {
   if (status === 0 || status === 401 || status === 402 || status === 403 || status === 408 || status === 429 || status >= 500) {
@@ -81,8 +179,141 @@ export class MiniMaxBridge {
   private port = 0;
   private attempts = new Map<string, MiniMaxTarget>();
   private cursor = 0;
+  private geminiCursor = 0;
+  private thoughtSigs = new Map<string, string>();
 
   constructor(private fetcher: typeof fetch = fetch, private upstreamBase = UPSTREAM_BASE) {}
+
+  private rememberSig(id: string, sig: string): void {
+    if (!id || !sig) return;
+    if (this.thoughtSigs.size > 500) {
+      const oldest = this.thoughtSigs.keys().next().value;
+      if (oldest) this.thoughtSigs.delete(oldest);
+    }
+    this.thoughtSigs.set(id, sig);
+  }
+
+  private async handleGemini(
+    res: http.ServerResponse,
+    target: MiniMaxTarget,
+    body: Record<string, unknown>,
+    rawBody: Buffer,
+    cliModel: string,
+    geminiModel: string,
+    isCountTokens: boolean,
+    effort: string,
+    abort: AbortController,
+  ): Promise<void> {
+    if (isCountTokens) {
+      const approx = Math.max(1, Math.ceil(rawBody.length / 4));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ input_tokens: approx }));
+      return;
+    }
+    const keys = (target.geminiKeys ?? []).filter(Boolean);
+    if (!keys.length) {
+      const mapped = anthropicError(401, 'No encrypted Gemini API keys loaded from vault.', []);
+      res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(mapped.body));
+      return;
+    }
+    const isStream = body.stream === true;
+    const gemReq = buildGeminiRequest(body, effort, this.thoughtSigs);
+    const encoded = JSON.stringify(gemReq);
+    const startIdx = this.geminiCursor++ % keys.length;
+    const attemptIndices = Array.from({ length: keys.length }, (_, offset) => (startIdx + offset) % keys.length);
+    let lastStatus = 500;
+    let lastDetail = 'Gemini upstream request failed';
+
+    for (let i = 0; i < attemptIndices.length; i++) {
+      const keyIndex = attemptIndices[i];
+      const apiKey = keys[keyIndex];
+      const routeAbort = new AbortController();
+      const timer = setTimeout(() => routeAbort.abort(), UPSTREAM_IDLE_MS);
+      const endpoint = `${GEMINI_BASE}/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      let upstreamRes: Response;
+      try {
+        upstreamRes = await this.fetcher(endpoint, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: encoded,
+          signal: AbortSignal.any([abort.signal, routeAbort.signal]),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        lastStatus = 503;
+        lastDetail = err instanceof Error ? err.message : 'Network error';
+        console.warn('gemini_upstream_error', JSON.stringify({ model: geminiModel, keyIndex, status: 0, detail: redact(lastDetail, keys).slice(0, 200) }));
+        target.onOutcome?.({ provider: 'gemini', model: geminiModel, keyIndex, ok: false, status: 0 });
+        if (i + 1 < attemptIndices.length && !abort.signal.aborted) continue;
+        break;
+      }
+      clearTimeout(timer);
+      if (!upstreamRes.ok) {
+        lastStatus = upstreamRes.status;
+        lastDetail = await upstreamRes.text().catch(() => `HTTP ${upstreamRes.status}`);
+        console.warn('gemini_upstream_error', JSON.stringify({ model: geminiModel, keyIndex, status: lastStatus, detail: redact(lastDetail, keys).slice(0, 200) }));
+        target.onOutcome?.({ provider: 'gemini', model: geminiModel, keyIndex, ok: false, status: lastStatus });
+        if (i + 1 < attemptIndices.length && shouldRotate(lastStatus, lastDetail) && !abort.signal.aborted) continue;
+        break;
+      }
+      const data = await upstreamRes.json() as Record<string, unknown>;
+      target.onOutcome?.({ provider: 'gemini', model: geminiModel, keyIndex, ok: true, status: 200 });
+      const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+      const first = (candidates[0] ?? {}) as Record<string, unknown>;
+      const contentObj = (first.content ?? {}) as Record<string, unknown>;
+      const gParts = Array.isArray(contentObj.parts) ? contentObj.parts : [];
+      const aContent: Record<string, unknown>[] = [];
+      let hasTool = false;
+      for (const p of gParts) {
+        if (!p || typeof p !== 'object') continue;
+        const part = p as Record<string, unknown>;
+        if (typeof part.text === 'string' && !part.thought && part.text.length) {
+          aContent.push({ type: 'text', text: part.text });
+        } else if (part.functionCall && typeof part.functionCall === 'object') {
+          const fc = part.functionCall as Record<string, unknown>;
+          const id = 'toolu_' + randomBytes(6).toString('hex');
+          if (typeof part.thoughtSignature === 'string') this.rememberSig(id, part.thoughtSignature);
+          aContent.push({ type: 'tool_use', id, name: String(fc.name ?? 'tool'), input: fc.args && typeof fc.args === 'object' ? fc.args : {} });
+          hasTool = true;
+        }
+      }
+      if (!aContent.length) aContent.push({ type: 'text', text: '' });
+      const usageMeta = (data.usageMetadata ?? {}) as Record<string, unknown>;
+      const usage = { input_tokens: Number(usageMeta.promptTokenCount ?? 0) || 0, output_tokens: Number(usageMeta.candidatesTokenCount ?? 0) || 0 };
+      const stopReason = hasTool ? 'tool_use' : String(first.finishReason ?? '').toUpperCase() === 'MAX_TOKENS' ? 'max_tokens' : 'end_turn';
+      const msgId = 'msg_' + randomBytes(8).toString('hex');
+
+      if (!isStream) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: msgId, type: 'message', role: 'assistant', model: cliModel, content: aContent, stop_reason: stopReason, stop_sequence: null, usage }));
+        return;
+      }
+
+      const sse = (event: string, payload: unknown) => `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      res.write(sse('message_start', { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: cliModel, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: usage.input_tokens, output_tokens: 0 } } }));
+      aContent.forEach((blk, idx) => {
+        if (blk.type === 'text') {
+          res.write(sse('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } }));
+          if (String(blk.text)) res.write(sse('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: blk.text } }));
+          res.write(sse('content_block_stop', { type: 'content_block_stop', index: idx }));
+        } else if (blk.type === 'tool_use') {
+          res.write(sse('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: blk.id, name: blk.name, input: {} } }));
+          res.write(sse('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(blk.input ?? {}) } }));
+          res.write(sse('content_block_stop', { type: 'content_block_stop', index: idx }));
+        }
+      });
+      res.write(sse('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: usage.output_tokens } }));
+      res.write(sse('message_stop', { type: 'message_stop' }));
+      res.end();
+      return;
+    }
+
+    const mapped = anthropicError(lastStatus, lastDetail, keys);
+    res.writeHead(mapped.httpStatus, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(mapped.body));
+  }
 
   get url(): string {
     if (!this.port) throw new Error('MiniMaxBridge has not been started.');
@@ -193,6 +424,19 @@ export class MiniMaxBridge {
     const isCountTokens = reqUrl.startsWith('/v1/messages/count_tokens');
     const cliModel = String(body.model ?? 'claude-opus-5-5');
     const resolved = this.resolveModel(cliModel, target);
+    const outCfg = body.output_config && typeof body.output_config === 'object' ? (body.output_config as Record<string, unknown>) : undefined;
+    const reqEffort = resolved.helperEffort ?? (typeof outCfg?.effort === 'string' ? outCfg.effort : undefined) ?? target.effort ?? 'high';
+    if (resolved.model.startsWith('gemini-')) {
+      const abortGem = new AbortController();
+      const onCloseGem = () => { if (!res.writableEnded) abortGem.abort(); };
+      res.on('close', onCloseGem);
+      try {
+        await this.handleGemini(res, target, body, rawBody, cliModel, resolved.model, isCountTokens, reqEffort, abortGem);
+      } finally {
+        req.off('close', onCloseGem);
+      }
+      return;
+    }
     const rewritten: Record<string, unknown> = { ...body, model: resolved.model };
     if (resolved.helperEffort && rewritten.output_config && typeof rewritten.output_config === 'object') {
       rewritten.output_config = { ...(rewritten.output_config as Record<string, unknown>), effort: resolved.helperEffort };

@@ -80,7 +80,7 @@ export function resolveHelperModel(value: string): string | undefined {
   if (!v || v === 'inherit') return undefined;
   if (isBrainModel(v) || isMiniMaxBrainModel(v)) return v;
   const lower = v.toLowerCase();
-  const aliases: Record<string, string> = { opus: 'anthropic/claude-opus-5-5', sonnet: 'anthropic/claude-sonnet-5-5', fable: 'anthropic/claude-fable-5-2', haiku: 'anthropic/claude-haiku-5-5', 'claude-haiku-5-5': 'anthropic/claude-haiku-5-5', 'anthropic/claude-haiku-5-5': 'anthropic/claude-haiku-5-5', 'minimax-m4': 'MiniMax-M4', 'm4': 'MiniMax-M4', 'minimax-m3.1-flash': 'MiniMax-M3.1-Flash' };
+  const aliases: Record<string, string> = { opus: 'anthropic/claude-opus-5-5', sonnet: 'anthropic/claude-sonnet-5-5', fable: 'anthropic/claude-fable-5-2', haiku: 'anthropic/claude-haiku-5-5', 'claude-haiku-5-5': 'anthropic/claude-haiku-5-5', 'anthropic/claude-haiku-5-5': 'anthropic/claude-haiku-5-5', 'minimax-m4': 'MiniMax-M4', 'm4': 'MiniMax-M4', 'minimax-m3.1-flash': 'MiniMax-M3.1-Flash', helium: 'gemini-4-helium', 'gemini-4-helium': 'gemini-4-helium' };
   if (aliases[lower]) return aliases[lower];
   const hit = [...BRAIN_MODELS, ...MINIMAX_BRAIN_MODELS].find(m => m.id.toLowerCase().endsWith('/' + lower) || m.label.toLowerCase() === lower);
   return hit?.id;

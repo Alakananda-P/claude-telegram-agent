@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig, configSecrets } from '../src/config.js';
 import { MiniMaxBridge } from '../src/minimax-bridge.js';
-import { MINIMAX_BRAIN_MODELS, DEFAULT_MINIMAX_MODEL, validSettings } from '../src/settings.js';
+import { MINIMAX_BRAIN_MODELS, GEMINI_HELIUM_EFFORTS, DEFAULT_MINIMAX_MODEL, validSettings } from '../src/settings.js';
+import { encryptGeminiKeys, decryptGeminiKeys, geminiVaultInput } from '../src/gemini-vault.js';
 import { StateStore } from '../src/state.js';
 import { Controller } from '../src/controller.js';
 import { KeyPool } from '../src/key-pool.js';
@@ -37,10 +38,52 @@ test('BRAIN_MODE=minimax disconnects main brain credentials without deleting env
   assert.ok(secrets.includes('mm-key-primary-secret-111'));
   assert.ok(secrets.includes('mm-key-backup-secret-222'));
 
-  assert.deepEqual(MINIMAX_BRAIN_MODELS.map(m => m.id), ['MiniMax-M4', 'MiniMax-M3.1-Flash']);
+  assert.deepEqual(MINIMAX_BRAIN_MODELS.map(m => m.id), ['MiniMax-M4', 'MiniMax-M3.1-Flash', 'gemini-4-helium']);
+  assert.deepEqual([...GEMINI_HELIUM_EFFORTS], ['low', 'medium', 'high', 'xhigh']);
   for (const m of MINIMAX_BRAIN_MODELS) {
     assert.equal(validSettings({ model: m.id, effort: 'high', fast: false }), true, m.id);
   }
+});
+
+test('Gemini vault encrypts with AES-256-GCM, blocks tool access, and MiniMaxBridge routes gemini-4-helium with rotation', async t => {
+  const master = 'a'.repeat(64);
+  const blob = encryptGeminiKeys(['gkey-1-secret', 'gkey-2-secret'], master);
+  assert.ok(!blob.includes('gkey-1-secret'));
+  assert.ok(!blob.includes('gkey-2-secret'));
+  assert.deepEqual(decryptGeminiKeys(blob, master), ['gkey-1-secret', 'gkey-2-secret']);
+  assert.deepEqual(decryptGeminiKeys(blob, 'b'.repeat(64)), [], 'wrong master key returns empty');
+  assert.equal(geminiVaultInput({ file_path: '/data/bot/gemini-keys.enc' }, '/data'), true);
+
+  const seenUrls: string[] = [];
+  const seenLevels: string[] = [];
+  const bridge = new MiniMaxBridge(async (url, init) => {
+    seenUrls.push(String(url));
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as { generationConfig?: { thinkingConfig?: { thinkingLevel?: string } } };
+    seenLevels.push(String(parsed.generationConfig?.thinkingConfig?.thinkingLevel ?? ''));
+    if (String(url).includes('gkey-1-secret')) {
+      return new Response(JSON.stringify({ error: { message: 'rate limit' } }), { status: 429 });
+    }
+    return new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: 'Hello from Helium' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 5 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  const baseUrl = await bridge.start();
+  t.after(() => bridge.stop());
+  const reg = bridge.register({ targetModel: 'gemini-4-helium', keys: [], geminiKeys: ['gkey-1-secret', 'gkey-2-secret'], effort: 'xhigh' });
+  t.after(() => reg.release());
+  const origWarn = console.warn; console.warn = () => {}; t.after(() => { console.warn = origWarn; });
+  const res = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'x-api-key': reg.key, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-opus-5-5', stream: true, messages: [{ role: 'user', content: 'hi' }], max_tokens: 64 }),
+  });
+  assert.equal(res.status, 200);
+  const sse = await res.text();
+  assert.match(sse, /Hello from Helium/);
+  assert.match(sse, /"model":"claude-opus-5-5"/);
+  assert.equal(seenUrls.length, 2, 'rotates past 429 key 1 to key 2');
+  assert.deepEqual(seenLevels, ['xhigh', 'xhigh']);
 });
 
 test('MiniMaxBridge rotates across both keys, fails over on 402/429, maps Haiku to Flash, and streams SSE cleanly', async t => {

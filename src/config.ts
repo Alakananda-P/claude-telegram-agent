@@ -2,6 +2,7 @@ import path from 'node:path';
 import { DEFAULT_BRAIN_MODEL, DEFAULT_MINIMAX_MODEL, EFFORTS, MODELS, familyOf, familySettings, isBrainModel, isMiniMaxBrainModel, mapLegacyClaudeToPerplexity, type Effort } from './settings.js';
 import type { ResponsesBridge } from './bridge.js';
 import type { MiniMaxBridge } from './minimax-bridge.js';
+import { loadGeminiVault } from './gemini-vault.js';
 
 export interface Config {
   token: string; owner: number; apiKey: string; dataDir: string;
@@ -12,6 +13,7 @@ export interface Config {
   openaiApiKey?: string;
   perplexityApiKey?: string;
   minimaxKeys?: string[];
+  geminiKeys?: string[];
   bridge?: ResponsesBridge;
   minimaxBridge?: MiniMaxBridge;
   upgradeGithubToken?: string; upgradeRenderToken?: string; upgradeRenderServiceId?: string;
@@ -42,6 +44,7 @@ export function configSecrets(c: Config): string[] {
     ...(c.openaiApiKey ? [c.openaiApiKey] : []),
     ...(c.perplexityApiKey ? [c.perplexityApiKey] : []),
     ...(c.minimaxKeys ?? []),
+    ...(c.geminiKeys ?? []),
     ...(c.upgradeGithubToken ? [c.upgradeGithubToken] : []),
     ...(c.upgradeRenderToken ? [c.upgradeRenderToken] : []),
     ...(c.backupKeys ?? []),
@@ -138,6 +141,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   if (backupEncryptionKey && !/^[a-f0-9]{64}$/i.test(backupEncryptionKey)) throw new Error('Set BACKUP_ENCRYPTION_KEY to 32 random bytes encoded as hex.');
   const elevenLabsKeys = [...new Set([env.ELEVENLABS_API_KEY ?? '', ...(env.ELEVENLABS_API_KEYS ?? '').split(',')].map(k => k.trim()).filter(Boolean))];
+  const dataDir = path.resolve(env.DATA_DIR ?? './data');
+  const geminiKeys = brainMode === 'minimax' ? loadGeminiVault(dataDir, backupEncryptionKey) : [];
   return {
     token, owner, apiKey,
     ...(brainMode !== 'main' ? { brainMode } : {}),
@@ -145,6 +150,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...(openaiApiKey ? { openaiApiKey } : {}),
     ...(perplexityApiKey ? { perplexityApiKey } : {}),
     ...(minimaxKeys.length ? { minimaxKeys } : {}),
+    ...(geminiKeys.length ? { geminiKeys } : {}),
     upgradeGithubToken: env.BOT_UPGRADE_GITHUB_TOKEN?.trim() || undefined,
     upgradeRenderToken: env.BOT_UPGRADE_RENDER_API_KEY?.trim() || undefined,
     upgradeRenderServiceId: env.BOT_UPGRADE_RENDER_SERVICE_ID?.trim() || undefined,
@@ -160,6 +166,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     timeoutMs: Math.min(positive('JOB_TIMEOUT_MINUTES', 20), 240) * 60_000,
     googleTools: (env.GOOGLE_TOOLS ?? 'true') === 'true',
     whatsappTools: (env.WHATSAPP_TOOLS ?? 'true') === 'true',
-    dataDir: path.resolve(env.DATA_DIR ?? './data'),
+    dataDir,
   };
 }

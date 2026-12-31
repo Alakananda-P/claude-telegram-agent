@@ -12,7 +12,7 @@ import { apiFailureMessage, apiReason, apiRerunNote, apiToolsUsedMessage, planAp
 import type { CrashJournal, PreviousRun } from './crash-journal.js';
 import { StateStore, StateSaveError, noteMessageId } from './state.js';
 import { authorized, projectName, redact, privatePreview, safeFile, safeJson, sendableFile, secretPath, systemBinary, detectTokens, maskTokens, PathAccessError, type Message, type Callback } from './safety.js';
-import { BRAIN_MODELS, MINIMAX_BRAIN_MODELS, EFFORTS, claudeSettings, effectiveSettings, familyOf, familySettings, isBrainModel, isMiniMaxBrainModel, mapLegacyClaudeToPerplexity, modelLabel, settingsFamily, settingsLabel, supportsFast, type AgentSettings, type Effort } from './settings.js';
+import { BRAIN_MODELS, MINIMAX_BRAIN_MODELS, GEMINI_HELIUM_EFFORTS, EFFORTS, claudeSettings, effectiveSettings, familyOf, familySettings, isBrainModel, isGeminiBrainModel, isMiniMaxBrainModel, mapLegacyClaudeToPerplexity, modelLabel, settingsFamily, settingsLabel, supportsFast, type AgentSettings, type Effort } from './settings.js';
 import { ModelCatalog, type CatalogModel } from './models.js';
 import { PriceBook } from './pricing.js';
 import { FINAL_DEPLOY_STATUSES, UpdateClient, UpdateError, type Deploy, type Http, type Updates } from './updater.js';
@@ -217,6 +217,20 @@ export class Controller {
   /** HTTP for publish_bot_upgrade deploys; undefined uses fetch (tests replace it). */
   upgradeHttp?: Http;
   private profileRequests = new Map<string, ProfileRequest>();
+  private killRequests = new Map<string, number>();
+  /** Overridable shutdown hook for /kill (suspends Render service if configured, then exits). */
+  onKill: () => Promise<void> = async () => {
+    if (this.config.upgradeRenderToken && this.config.upgradeRenderServiceId) {
+      try {
+        await fetch(`https://api.render.com/v1/services/${encodeURIComponent(this.config.upgradeRenderServiceId)}/suspend`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${this.config.upgradeRenderToken}` },
+          signal: AbortSignal.timeout(10_000),
+        });
+      } catch { /* best effort; process still exits */ }
+    }
+    process.exit(0);
+  };
   private renderEnvApprovals?: RenderEnvApprovals;
   /** Render API transport for render_env_* (tests inject a fake). */
   renderHttp?: RenderHttp;
@@ -337,7 +351,8 @@ export class Controller {
     if (this.minimaxMode) {
       const chosen = isMiniMaxBrainModel(settings.model) ? settings.model : this.config.model;
       const { family: _family, ...rest } = settings;
-      return effectiveSettings({ ...rest, model: chosen }, m => supportsFast(m));
+      const effort = isGeminiBrainModel(chosen) && !GEMINI_HELIUM_EFFORTS.includes(rest.effort as typeof GEMINI_HELIUM_EFFORTS[number]) ? 'xhigh' : rest.effort;
+      return effectiveSettings({ ...rest, model: chosen, effort }, m => supportsFast(m));
     }
     if (this.bridgeMode || isBrainModel(settings.model)) {
       const target = isBrainModel(settings.model) ? settings.model : (this.config.perplexityApiKey ? mapLegacyClaudeToPerplexity(settings.model) : this.config.model);
@@ -661,7 +676,7 @@ export class Controller {
       return;
     }
     const projectCallback = /^(pnew|ppage (?:active|archived|trashed) \d+|(?:pinfo|pedit|parchive|parchok|ptrash|ptrashok|prestore|ppurge) [a-zA-Z0-9][a-zA-Z0-9_-]{0,47}|pfiles [a-zA-Z0-9][a-zA-Z0-9_-]{0,47} \d+|ppurgeok [a-f0-9]{8})$/.test(data);
-    if (!/^(menu|help|status|stop|rename|new chat|fresh|model(?: [a-zA-Z0-9_./-]{1,64})?|efforts(?: (?:low|medium|high|xhigh|max))?|fast(?: (?:on|off))?|token count|cost|memory(?: (?:on|off|confirm-clear|clear))?|session(?: [a-zA-Z0-9_-]+)?|sessionpage \d+|history [a-zA-Z0-9_-]+ \d+|projects|project [a-zA-Z0-9_-]+|files|batch|process(?: [a-zA-Z0-9_-]+)?|discard [a-zA-Z0-9_-]+|queue(?: (?:pause|resume))?|task(?:cancel|first|retry|confirm) [a-zA-Z0-9_-]+|schedules|schedule(?:pause|resume|delete) [a-zA-Z0-9_-]+|trash|(?:delete|trashmove|restore|purge|purgeconfirm) [a-zA-Z0-9_-]+|backup(?: (?:export|files|daily|off))?|restorebackup confirm|health(?: retry)?|keys(?: retired)?|keyhistory [a-f0-9]{16} \d+|keyremove [a-f0-9]{16}|background(?: \d+)?|backgroundlog [a-f0-9]{16} \d+|backgroundcancel [a-f0-9]{16}|plan(?:ok|no) [a-f0-9]{8}|update(?:ok|no) [a-f0-9]{8}|deupdate(?:ok|no) [a-f0-9]{8}|upgrade(?:confirm|cancel) [a-f0-9]{8}|profile(?:ok|no) [a-f0-9]{8}|clock|games|pc(?: disconnect)?)$/.test(data) && !projectCallback) return;
+    if (!/^(menu|help|status|stop|kill|kill(?:ok|no) [a-f0-9]{8}|rename|new chat|fresh|model(?: [a-zA-Z0-9_./-]{1,64})?|efforts(?: (?:low|medium|high|xhigh|max))?|fast(?: (?:on|off))?|token count|cost|memory(?: (?:on|off|confirm-clear|clear))?|session(?: [a-zA-Z0-9_-]+)?|sessionpage \d+|history [a-zA-Z0-9_-]+ \d+|projects|project [a-zA-Z0-9_-]+|files|batch|process(?: [a-zA-Z0-9_-]+)?|discard [a-zA-Z0-9_-]+|queue(?: (?:pause|resume))?|task(?:cancel|first|retry|confirm) [a-zA-Z0-9_-]+|schedules|schedule(?:pause|resume|delete) [a-zA-Z0-9_-]+|trash|(?:delete|trashmove|restore|purge|purgeconfirm) [a-zA-Z0-9_-]+|backup(?: (?:export|files|daily|off))?|restorebackup confirm|health(?: retry)?|keys(?: retired)?|keyhistory [a-f0-9]{16} \d+|keyremove [a-f0-9]{16}|background(?: \d+)?|backgroundlog [a-f0-9]{16} \d+|backgroundcancel [a-f0-9]{16}|plan(?:ok|no) [a-f0-9]{8}|update(?:ok|no) [a-f0-9]{8}|deupdate(?:ok|no) [a-f0-9]{8}|upgrade(?:confirm|cancel) [a-f0-9]{8}|profile(?:ok|no) [a-f0-9]{8}|clock|games|pc(?: disconnect)?)$/.test(data) && !projectCallback) return;
     await this.buttonPress.run({ editId: callback.message.message_id }, async () => { try {
       if (data === 'memory confirm-clear') await this.confirmMemoryClear();
       else {
@@ -683,6 +698,7 @@ export class Controller {
     let m: RegExpExecArray | null;
     if ((m = /^google(?:ok|no) ([a-f0-9]{8})$/.exec(data))) return 'google-' + m[1];
     if ((m = /^upgrade(?:confirm|cancel) (\S+)$/.exec(data))) return 'upgrade-' + m[1];
+    if ((m = /^kill(?:ok|no) ([a-f0-9]{8})$/.exec(data))) return 'kill-' + m[1];
     if ((m = /^profile(?:ok|no) (\S+)$/.exec(data))) return 'profile-' + m[1];
     if ((m = WA_CALLBACK.exec(data))) return 'wa-' + m[2];
     // Remote PC panels (remote-pc.ts): rpcok/rpcno/rpcrev <16-hex token>, panel scope rpc-<first 8>.
@@ -877,7 +893,8 @@ export class Controller {
         const activeId = this.resolved(s).model;
         const choices = MINIMAX_BRAIN_MODELS.map(m => button((m.id === activeId ? '✓ ' : '') + m.label, 'model ' + m.id));
         const rows: Buttons = []; for (let i = 0; i < choices.length; i += 2) rows.push(choices.slice(i, i + 2));
-        return this.panel(`Model (Second Brain · MiniMax)\n\nCurrent: ${settingsLabel(this.resolved(s))}\nRotating backup keys: ${(this.config.minimaxKeys ?? []).length} configured.`, [...rows, ...BACK]);
+        const gemCount = (this.config.geminiKeys ?? []).length;
+        return this.panel(`Model (Second Brain · MiniMax + Gemini)\n\nCurrent: ${settingsLabel(this.resolved(s))}\nMiniMax keys: ${(this.config.minimaxKeys ?? []).length} configured · Encrypted Gemini keys: ${gemCount} active.`, [...rows, ...BACK]);
       }
       if (this.bridgeMode) {
         const available = BRAIN_MODELS.filter(m => m.provider === 'openai' ? !!(this.config.openaiApiKey || this.config.perplexityApiKey) : !!this.config.perplexityApiKey);
@@ -892,9 +909,12 @@ export class Controller {
       return this.panel(`Model\n\nCurrent: ${settingsLabel(this.resolved(s))}\nChoose the model for your next task. Each choice runs the newest model of that family.`, [...rows, ...BACK]);
     }
     if (command === 'efforts' || command === 'effort') {
-      const levels = this.bridgeMode ? [...EFFORTS] : this.effortsFor(this.models.current().get(settingsFamily(s))); const effort = this.resolved(s).effort;
-      const choices = levels.map(v => button((effort === v ? '✓ ' : '') + v, 'efforts ' + v));
-      return this.panel(`Reasoning effort\n\nCurrent: ${effort}\nHigher effort can take longer and use more tokens.`, [choices.slice(0, 3), ...(choices.length > 3 ? [choices.slice(3)] : []), ...BACK]);
+      const activeModel = this.resolved(s).model;
+      const levels = isGeminiBrainModel(activeModel) ? [...GEMINI_HELIUM_EFFORTS] : this.bridgeMode ? [...EFFORTS] : this.effortsFor(this.models.current().get(settingsFamily(s)));
+      const effort = this.resolved(s).effort;
+      const labelOf = (v: string) => (isGeminiBrainModel(activeModel) && v === 'xhigh' ? 'Extra High' : v[0].toUpperCase() + v.slice(1));
+      const choices = levels.map(v => button((effort === v ? '✓ ' : '') + labelOf(v), 'efforts ' + v));
+      return this.panel(`Reasoning effort\n\nCurrent: ${labelOf(effort)}${isGeminiBrainModel(activeModel) ? ' (Gemini 4 Helium: Low / Medium / High / Extra High)' : ''}\nHigher effort can take longer and use more tokens.`, [choices.slice(0, 2), ...(choices.length > 2 ? [choices.slice(2)] : []), ...BACK]);
     }
     if (command === 'fast') {
       const fastList = this.minimaxMode
@@ -1018,6 +1038,45 @@ export class Controller {
       const waiting = this.store.data.tasks!.filter(t => t.status === 'queued').length;
       return this.say(`Stop requested for the running task. File edits already made are kept; external effects are not undone.${waiting ? ` ${waiting} queued task(s) continue; pause them from /queue.` : ''}`);
     }
+    if (command === 'kill') {
+      const stamp = Date.now();
+      for (const [k, exp] of this.killRequests) if (exp <= stamp) this.killRequests.delete(k);
+      const token = randomUUID().slice(0, 8);
+      this.killRequests.set(token, stamp + 5 * 60_000);
+      const activeWa = this.whatsappBridge ? Number((this.whatsappBridge.listWorkers() as { active?: number }).active ?? 0) : 0;
+      const enabledSchedules = (this.store.data.schedules ?? []).filter(s => s.enabled).length;
+      const runningTasks = this.running ? 1 : 0;
+      return this.panel(
+        `🛑 KILL PROJECT MYRA?\n\nThis will immediately shut down:\n• Running task (${runningTasks}) & pause the queue\n• WhatsApp workers (${activeWa} active) & WhatsApp link\n• All background jobs & scripts\n• All enabled schedules (${enabledSchedules} will be paused)\n• The live bot worker${this.config.upgradeRenderToken && this.config.upgradeRenderServiceId ? ' (and suspend the Render service)' : ''}\n\nConfirm below (expires in 5 minutes):`,
+        [[button('🛑 KILL NOW', 'killok ' + token), button('Cancel', 'killno ' + token)]],
+        'kill-' + token,
+      );
+    }
+    if (command === 'killno') {
+      this.killRequests.delete(argument);
+      await this.dismiss('kill-' + argument);
+      return this.say('Kill cancelled. Project Myra keeps running.', true);
+    }
+    if (command === 'killok') {
+      const exp = this.killRequests.get(argument);
+      this.killRequests.delete(argument);
+      await this.dismiss('kill-' + argument);
+      if (!exp || exp <= Date.now()) return this.say('This /kill confirmation expired. Run /kill again if you still want to shut down.', true);
+      const waWorkersStopped = this.whatsappBridge?.stopAllWorkers('killed') ?? 0;
+      let pausedSchedules = 0;
+      for (const s of this.store.data.schedules ?? []) {
+        if (s.enabled) { s.enabled = false; pausedSchedules++; }
+      }
+      const cancelledQueued = (this.store.data.tasks ?? []).filter(t => t.status === 'queued').length;
+      await this.automation.setPaused(true, 'killed');
+      await this.store.save().catch(() => {});
+      const willSuspend = !!(this.config.upgradeRenderToken && this.config.upgradeRenderServiceId);
+      await this.say(`🛑 Project Myra shutting down now.\n• Stopped WhatsApp workers: ${waWorkersStopped}\n• Paused schedules: ${pausedSchedules}\n• Queue paused (${cancelledQueued} queued task(s) held)\n• Stopping running task, background jobs, WhatsApp & Remote PC\n${willSuspend ? '• Suspending Render service' : '• Exiting process'}`, true);
+      await this.stop();
+      await this.store.save().catch(() => {});
+      await this.onKill();
+      return;
+    }
     if (this.pump && command && !['run', 'get', 'files', 'session', 'new', 'fresh', 'project', 'rename'].includes(command)) return this.say('Busy with your current task. New messages steer it; change settings after it finishes. You can switch chats now; messages in another chat are queued.');
     if (this.persistenceFailed) return this.say('State storage failed. Restart only after checking the persistent disk; new tasks are disabled.');
     if (command === 'update' || command === 'updateok' || command === 'updateno') return this.updateCommand(command, argument);
@@ -1035,10 +1094,10 @@ export class Controller {
         if (command === 'model') {
           if (this.minimaxMode) {
             const q = argument.trim().toLowerCase();
-            const alias: Record<string, string> = { m4: 'MiniMax-M4', flash: 'MiniMax-M3.1-Flash', 'm3.1-flash': 'MiniMax-M3.1-Flash' };
+            const alias: Record<string, string> = { m4: 'MiniMax-M4', flash: 'MiniMax-M3.1-Flash', 'm3.1-flash': 'MiniMax-M3.1-Flash', helium: 'gemini-4-helium', 'gemini-4-helium': 'gemini-4-helium' };
             const resolvedArg = (alias[q] ?? argument.trim()).toLowerCase();
             const matched = MINIMAX_BRAIN_MODELS.find(m => m.id.toLowerCase() === resolvedArg || m.label.toLowerCase() === q);
-            if (!matched) return this.panel('Unknown Second Brain model. Choose MiniMax-M4 or MiniMax-M3.1-Flash from /model.');
+            if (!matched) return this.panel('Unknown Second Brain model. Choose MiniMax-M4, MiniMax-M3.1-Flash, or Gemini 4 Helium from /model.');
             const { family: _old, ...rest } = next;
             next = { ...rest, model: matched.id };
           } else if (this.bridgeMode) {
@@ -1065,9 +1124,9 @@ export class Controller {
           if (!['on', 'off'].includes(argument.toLowerCase())) return this.panel('Use /fast on or /fast off.');
           next.fast = argument.toLowerCase() === 'on';
         } else {
-          if (!EFFORTS.includes(argument.toLowerCase() as Effort)) return this.panel('Choose low, medium, high, xhigh or max.');
-          const levels = this.bridgeMode ? [...EFFORTS] : this.effortsFor(this.models.current().get(settingsFamily(next)));
-          if (!levels.includes(argument.toLowerCase() as Effort)) return this.panel('This model supports: ' + levels.join(', ') + '.');
+          const activeModel = this.resolved(next).model;
+          const allowedEfforts = isGeminiBrainModel(activeModel) ? [...GEMINI_HELIUM_EFFORTS] : this.bridgeMode ? [...EFFORTS] : this.effortsFor(this.models.current().get(settingsFamily(next)));
+          if (!allowedEfforts.includes(argument.toLowerCase() as Effort)) return this.panel('This model supports: ' + allowedEfforts.join(', ') + '.');
           next.effort = argument.toLowerCase() as Effort;
         }
         this.store.data.settings = next;

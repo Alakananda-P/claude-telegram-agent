@@ -650,3 +650,122 @@ test('phase 2 fix: media stored before Phase 2 explains why it cannot be opened'
   await assert.rejects(t.wa.readMedia(t.root, { chat: RAHUL, message_id: 'M1' }), /That message is text, not a photo/);
   await t.wa.stop();
 });
+
+test('tick status: tracks sent/delivered/read/played monotonically in 1:1 and per-member receipts in groups', async () => {
+  const t = await connected();
+  // 1. Outgoing approved message starts as sent (1 grey tick)
+  await t.wa.requestSend({ to: RAHUL, text: 'Hello Ridima' });
+  await t.tap('ok');
+  const sentId = 'SENT1';
+  let st = await t.wa.messageStatus({ chat: RAHUL, message_id: sentId }) as { status: { state: string; ticks: number; label: string; sentAt?: string; deliveredAt?: string; readAt?: string } };
+  assert.equal(st.status.state, 'sent');
+  assert.equal(st.status.ticks, 1);
+  assert.equal(st.status.label, 'sent (1 grey tick)');
+  assert.ok(st.status.sentAt);
+
+  // 2. messages.update advances to delivered (2 grey ticks)
+  t.s.emit('messages.update', [{ key: { remoteJid: RAHUL, id: sentId, fromMe: true }, update: { status: 3 } }]);
+  st = await t.wa.messageStatus({ chat: RAHUL, message_id: sentId }) as typeof st;
+  assert.equal(st.status.state, 'delivered');
+  assert.equal(st.status.ticks, 2);
+  assert.equal(st.status.label, 'delivered (2 grey ticks)');
+  assert.ok(st.status.deliveredAt);
+
+  // 3. Stale lower status (sent=2 or error=0) never downgrades delivered
+  t.s.emit('messages.update', [{ key: { remoteJid: RAHUL, id: sentId, fromMe: true }, update: { status: 2 } }]);
+  t.s.emit('messages.update', [{ key: { remoteJid: RAHUL, id: sentId, fromMe: true }, update: { status: 0 } }]);
+  st = await t.wa.messageStatus({ chat: RAHUL, message_id: sentId }) as typeof st;
+  assert.equal(st.status.state, 'delivered');
+
+  // 4. message-receipt.update upgrades to read (2 blue ticks) with exact timestamp and appears in wa_read_chat
+  t.s.emit('message-receipt.update', [{ key: { remoteJid: RAHUL, id: sentId, fromMe: true }, receipt: { userJid: RAHUL, readTimestamp: 1764901234 } }]);
+  const read = await t.wa.readChat({ chat: RAHUL });
+  const msg = (read.messages as { id: string; status?: { state: string; label: string; readAt?: string } }[]).find(m => m.id === sentId)!;
+  assert.equal(msg.status!.state, 'read');
+  assert.equal(msg.status!.label, 'read (2 blue ticks)');
+  assert.equal(msg.status!.readAt, new Date(1764901234 * 1000).toISOString());
+
+  // 5. Re-upserting the same message with lower status preserves higher status
+  t.s.emit('messages.upsert', { type: 'append', messages: [{ key: { remoteJid: RAHUL, id: sentId, fromMe: true }, message: { conversation: 'Hello Ridima' }, messageTimestamp: 1764901200, status: 2 }] });
+  st = await t.wa.messageStatus({ chat: RAHUL, message_id: sentId }) as typeof st;
+  assert.equal(st.status.state, 'read');
+
+  // 6. Group message tracks per-member receipts
+  await t.wa.requestSend({ to: GROUP, text: 'Team update' });
+  await t.tap('ok');
+  const gSentId = 'SENT2';
+  t.s.emit('message-receipt.update', [{ key: { remoteJid: GROUP, id: gSentId, fromMe: true }, receipt: { userJid: RAHUL, readTimestamp: 1764901500 } }]);
+  const gst = await t.wa.messageStatus({ chat: GROUP, message_id: gSentId }) as { status: { state: string; readBy?: { who: string; at: string }[] } };
+  assert.equal(gst.status.state, 'read');
+  assert.equal(gst.status.readBy!.length, 1);
+  assert.match(gst.status.readBy![0].who, /Rahul Sharma/);
+
+  // 7. Incoming message explains tick status is only for outgoing messages
+  const inc = await t.wa.messageStatus({ chat: RAHUL, message_id: 'M1' }) as { note: string };
+  assert.match(inc.note, /only applies to outgoing messages/);
+
+  // 8. String enum status in messages.upsert works too
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'ENUM1', fromMe: true }, message: { conversation: 'voice' }, messageTimestamp: 1764901600, status: 'PLAYED' }] });
+  const est = await t.wa.messageStatus({ chat: RAHUL, message_id: 'ENUM1' }) as { status: { state: string; label: string } };
+  assert.equal(est.status.state, 'played');
+  assert.equal(est.status.label, 'played (2 blue ticks)');
+  await t.wa.stop();
+});
+
+test('wa_worker: pre-start approval gate, auto-send without per-message taps, stopOnReply, auto_reply keyword, and stopAllWorkers', async () => {
+  const t = await connected();
+  assert.equal(t.wa.workerTemplates().length, 4);
+
+  // Refuses secrets in worker messages
+  await assert.rejects(t.wa.requestWorker({ template: 'reminder', name: 'Leak', to: RAHUL, messages: ['key super-secret-config-value'] }), /password, key, token or ID number/);
+
+  // 1. One-shot reminder stages confirmation panel; nothing sent before tap
+  await t.wa.requestWorker({ template: 'reminder', name: 'Exam Ping', to: RAHUL, messages: ['Good luck for exam!'], startDelayMinutes: 0, maxSends: 1 });
+  assert.equal(t.s.sent.length, 0);
+  assert.match(t.panels.at(-1)!.text, /Start this WhatsApp Worker\?/);
+  assert.match(t.panels.at(-1)!.text, /WITHOUT per-message Approve taps/);
+  await t.tap('ok');
+  await until(() => t.s.sent.length === 1);
+  assert.equal(t.s.sent[0].content.text, 'Good luck for exam!');
+  assert.equal((t.wa.listWorkers() as { active: number }).active, 0, 'one-shot completes after maxSends=1');
+
+  // 2. Follow-up worker with stopOnReply stops when recipient replies
+  await t.wa.requestWorker({ template: 'follow_up', name: 'Follow Up', to: RAHUL, messages: ['Ping 1', 'Ping 2'], startDelayMinutes: 60, intervalMinutes: 60, stopOnReply: true });
+  await t.tap('ok');
+  assert.equal((t.wa.listWorkers() as { active: number }).active, 1);
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'REPLY1', fromMe: false }, message: { conversation: 'haan dekha' }, messageTimestamp: 1764902000 }] });
+  const afterReply = (t.wa.listWorkers() as { workers: { name: string; status: string }[] }).workers.find(w => w.name === 'Follow Up')!;
+  assert.equal(afterReply.status, 'replied');
+
+  // 3. Auto-reply worker responds only to keyword match without per-message approval
+  await t.wa.requestWorker({ template: 'auto_reply', name: 'Price Bot', to: RAHUL, messages: ['Rate ₹500 hai'], triggerKeyword: 'rate', intervalMinutes: 1, maxSends: 2 });
+  await t.tap('ok');
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'AR1', fromMe: false }, message: { conversation: 'hello' }, messageTimestamp: 1764902100 }] });
+  await tick();
+  assert.equal(t.s.sent.length, 1, 'non-matching message ignored');
+  t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'AR2', fromMe: false }, message: { conversation: 'bhai rate kya hai' }, messageTimestamp: 1764902110 }] });
+  await until(() => t.s.sent.length === 2);
+  assert.equal(t.s.sent[1].content.text, 'Rate ₹500 hai');
+
+  // 4. Worker without expiresMinutes/maxSends stays live indefinitely and enforces 5 RPM
+  await t.wa.requestWorker({ template: 'auto_reply', name: 'Burst Bot', to: RAHUL, messages: ['pong'], triggerKeyword: 'ping', intervalMinutes: 0 });
+  await t.tap('ok');
+  const bView = (t.wa.listWorkers() as { workers: { name: string; expiresAt: string; maxSends: string | number; limitPerDay: number; limitPerMin: number }[] }).workers.find(w => w.name === 'Burst Bot')!;
+  assert.equal(bView.expiresAt, 'never');
+  assert.equal(bView.maxSends, 'unlimited');
+  assert.equal(bView.limitPerDay, 50);
+  assert.equal(bView.limitPerMin, 5);
+  const before = t.s.sent.length;
+  for (let i = 0; i < 6; i++) {
+    t.s.emit('messages.upsert', { type: 'notify', messages: [{ key: { remoteJid: RAHUL, id: 'RPM' + i, fromMe: false }, message: { conversation: 'ping ' + i }, messageTimestamp: 1764902200 + i }] });
+    await tick();
+  }
+  assert.equal(t.s.sent.length - before, 5, '5 RPM cap stops 6th burst message in the same minute');
+
+  // 5. stopAllWorkers('killed') stops active workers immediately (used by /kill)
+  const stopped = t.wa.stopAllWorkers('killed');
+  assert.equal(stopped, 2);
+  const arWorker = (t.wa.listWorkers() as { workers: { name: string; status: string }[] }).workers.find(w => w.name === 'Price Bot')!;
+  assert.equal(arWorker.status, 'killed');
+  await t.wa.stop();
+});

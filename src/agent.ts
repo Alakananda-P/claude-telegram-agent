@@ -11,6 +11,7 @@ import { MEMORY_TOOL_NAMES, memoryServer } from './memory-tools.js';
 import { NativeBackground } from './native-background.js';
 import { privatePreview } from './safety.js';
 import { whatsappInput } from './whatsapp.js';
+import { geminiVaultInput } from './gemini-vault.js';
 import { remotePcInput } from './remote-pc.js';
 import { GOOGLE_PROMPT } from './google-tools.js';
 import { WHATSAPP_PROMPT } from './whatsapp-tools.js';
@@ -115,7 +116,7 @@ export function agentEnvironment(config: Config): Record<string, string | undefi
 export function bridgeEnvironment(config: Config, targetModel: string, fast: boolean, effort: string, onFailover?: BridgeTarget['onFailover'], helpers?: BridgeTarget['helpers']): { env: Record<string, string | undefined>; release: () => void } {
   const base = agentEnvironment(config);
   if (config.brainMode === 'minimax' && config.minimaxBridge) {
-    const reg = config.minimaxBridge.register({ targetModel, keys: config.minimaxKeys ?? [], ...(helpers ? { helpers } : {}) });
+    const reg = config.minimaxBridge.register({ targetModel, keys: config.minimaxKeys ?? [], geminiKeys: config.geminiKeys ?? [], effort, ...(helpers ? { helpers } : {}) });
     return {
       env: {
         ...base,
@@ -273,6 +274,9 @@ export class ClaudeRunner implements Runner {
         if (event.hook_event_name !== 'PreToolUse') return {};
         const helperId = (event as { agent_id?: string }).agent_id;
         // The WhatsApp login keys and chat store: whoever reads them can act as the owner's WhatsApp without the approval tap.
+        if (geminiVaultInput(event.tool_input, this.config.dataDir)) {
+          return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Access to the encrypted Gemini key vault is blocked.' } };
+        }
         if (whatsappInput(event.tool_input, this.config.dataDir)) {
           return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,
             permissionDecisionReason: 'The WhatsApp login and store folder is private to the host. Use the wa_* tools to read chats; never read, copy or move those files.' } };
